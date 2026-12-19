@@ -112,6 +112,24 @@ export interface ProvenanceGraph {
   edges: ProvenanceEdgeRecord[];
 }
 
+export interface NfcTagRecord {
+  tagUid: string;
+  unitId: string;
+  brand: string;
+  encryptedAesKey: string;
+  lastCounter: number;
+  updatedAt: string;
+}
+
+export interface ApiKeyRecord {
+  id: string;
+  keyHash: string;
+  partnerName: string;
+  rateLimitPerMin: number;
+  active: boolean;
+  createdAt: string;
+}
+
 function buildProvenanceGraph(unitId: string, edges: ProvenanceEdgeRecord[]): ProvenanceGraph {
   const nodeIds = new Set<string>();
   for (const edge of edges) {
@@ -168,6 +186,17 @@ export interface Repository {
   getPasskeyWalletByAddress(walletAddress: string): Promise<PasskeyWalletRecord | null>;
 
   getProvenanceGraph(unitId: string): Promise<ProvenanceGraph>;
+
+  upsertNfcTag(tag: NfcTagRecord): Promise<void>;
+  getNfcTag(tagUid: string): Promise<NfcTagRecord | null>;
+  listNfcTags(): Promise<NfcTagRecord[]>;
+  advanceNfcCounter(
+    tagUid: string,
+    newCounter: number,
+  ): Promise<{ updated: boolean; previousCounter: number }>;
+
+  upsertApiKey(apiKey: ApiKeyRecord): Promise<void>;
+  getApiKeyByHash(keyHash: string): Promise<ApiKeyRecord | null>;
 }
 
 export class InMemoryRepository implements Repository {
@@ -183,6 +212,8 @@ export class InMemoryRepository implements Repository {
   protected readonly scans = new Map<string, number>();
   protected readonly passkeyWallets = new Map<string, PasskeyWalletRecord>();
   protected readonly provenanceEdges = new Map<string, ProvenanceEdgeRecord>();
+  protected readonly nfcTags = new Map<string, NfcTagRecord>();
+  protected readonly apiKeys = new Map<string, ApiKeyRecord>();
 
   async upsertBrand(brand: BrandRecord): Promise<void> {
     this.brands.set(brand.address, { ...brand });
@@ -409,6 +440,47 @@ export class InMemoryRepository implements Repository {
       .filter((e) => e.unitId === unitId)
       .sort((a, b) => a.blockTime.localeCompare(b.blockTime) || a.id.localeCompare(b.id));
     return buildProvenanceGraph(unitId, edges);
+  }
+
+  async upsertNfcTag(tag: NfcTagRecord): Promise<void> {
+    this.nfcTags.set(tag.tagUid.toLowerCase(), { ...tag, tagUid: tag.tagUid.toLowerCase() });
+  }
+
+  async getNfcTag(tagUid: string): Promise<NfcTagRecord | null> {
+    return this.nfcTags.get(tagUid.toLowerCase()) ?? null;
+  }
+
+  async listNfcTags(): Promise<NfcTagRecord[]> {
+    return [...this.nfcTags.values()];
+  }
+
+  async advanceNfcCounter(
+    tagUid: string,
+    newCounter: number,
+  ): Promise<{ updated: boolean; previousCounter: number }> {
+    const normalized = tagUid.toLowerCase();
+    const existing = this.nfcTags.get(normalized);
+    if (!existing) {
+      return { updated: false, previousCounter: 0 };
+    }
+    if (newCounter <= existing.lastCounter) {
+      return { updated: false, previousCounter: existing.lastCounter };
+    }
+    const previousCounter = existing.lastCounter;
+    this.nfcTags.set(normalized, {
+      ...existing,
+      lastCounter: newCounter,
+      updatedAt: new Date().toISOString(),
+    });
+    return { updated: true, previousCounter };
+  }
+
+  async upsertApiKey(apiKey: ApiKeyRecord): Promise<void> {
+    this.apiKeys.set(apiKey.keyHash, { ...apiKey });
+  }
+
+  async getApiKeyByHash(keyHash: string): Promise<ApiKeyRecord | null> {
+    return this.apiKeys.get(keyHash) ?? null;
   }
 }
 
@@ -1106,5 +1178,110 @@ export class PostgresRepository implements Repository {
       blockTime: new Date(String(row.block_time)).toISOString(),
     }));
     return buildProvenanceGraph(unitId, edges);
+  }
+
+  async upsertNfcTag(tag: NfcTagRecord): Promise<void> {
+    const normalizedUid = tag.tagUid.toLowerCase();
+    await this.pool.query(
+      `INSERT INTO nfc_tags (tag_uid, unit_id, brand, encrypted_aes_key, last_counter, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (tag_uid) DO UPDATE
+       SET unit_id = EXCLUDED.unit_id,
+           brand = EXCLUDED.brand,
+           encrypted_aes_key = EXCLUDED.encrypted_aes_key,
+           last_counter = EXCLUDED.last_counter,
+           updated_at = EXCLUDED.updated_at`,
+      [normalizedUid, tag.unitId, tag.brand, tag.encryptedAesKey, tag.lastCounter, tag.updatedAt],
+    );
+  }
+
+  async getNfcTag(tagUid: string): Promise<NfcTagRecord | null> {
+    const res = await this.pool.query(
+      `SELECT tag_uid, unit_id, brand, encrypted_aes_key, last_counter, updated_at
+       FROM nfc_tags WHERE tag_uid = $1`,
+      [tagUid.toLowerCase()],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      tagUid: String(row.tag_uid),
+      unitId: String(row.unit_id),
+      brand: String(row.brand),
+      encryptedAesKey: String(row.encrypted_aes_key),
+      lastCounter: Number(row.last_counter),
+      updatedAt: new Date(String(row.updated_at)).toISOString(),
+    };
+  }
+
+  async listNfcTags(): Promise<NfcTagRecord[]> {
+    const res = await this.pool.query(
+      `SELECT tag_uid, unit_id, brand, encrypted_aes_key, last_counter, updated_at
+       FROM nfc_tags ORDER BY updated_at DESC`,
+    );
+    return res.rows.map((row) => ({
+      tagUid: String(row.tag_uid),
+      unitId: String(row.unit_id),
+      brand: String(row.brand),
+      encryptedAesKey: String(row.encrypted_aes_key),
+      lastCounter: Number(row.last_counter),
+      updatedAt: new Date(String(row.updated_at)).toISOString(),
+    }));
+  }
+
+  async advanceNfcCounter(
+    tagUid: string,
+    newCounter: number,
+  ): Promise<{ updated: boolean; previousCounter: number }> {
+    const normalizedUid = tagUid.toLowerCase();
+    const res = await this.pool.query(
+      `UPDATE nfc_tags
+       SET last_counter = $2, updated_at = NOW()
+       WHERE tag_uid = $1 AND last_counter < $2
+       RETURNING last_counter`,
+      [normalizedUid, newCounter],
+    );
+    if ((res.rowCount ?? 0) > 0) {
+      return { updated: true, previousCounter: newCounter };
+    }
+    const existing = await this.getNfcTag(normalizedUid);
+    return { updated: false, previousCounter: existing?.lastCounter ?? 0 };
+  }
+
+  async upsertApiKey(apiKey: ApiKeyRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO api_keys (id, key_hash, partner_name, rate_limit_per_min, active, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (id) DO UPDATE
+       SET key_hash = EXCLUDED.key_hash,
+           partner_name = EXCLUDED.partner_name,
+           rate_limit_per_min = EXCLUDED.rate_limit_per_min,
+           active = EXCLUDED.active`,
+      [
+        apiKey.id,
+        apiKey.keyHash,
+        apiKey.partnerName,
+        apiKey.rateLimitPerMin,
+        apiKey.active,
+        apiKey.createdAt,
+      ],
+    );
+  }
+
+  async getApiKeyByHash(keyHash: string): Promise<ApiKeyRecord | null> {
+    const res = await this.pool.query(
+      `SELECT id, key_hash, partner_name, rate_limit_per_min, active, created_at
+       FROM api_keys WHERE key_hash = $1`,
+      [keyHash],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      keyHash: String(row.key_hash),
+      partnerName: String(row.partner_name),
+      rateLimitPerMin: Number(row.rate_limit_per_min),
+      active: Boolean(row.active),
+      createdAt: new Date(String(row.created_at)).toISOString(),
+    };
   }
 }

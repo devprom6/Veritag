@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from "node:crypto";
 import { Address, Keypair, StrKey, xdr } from "@stellar/stellar-sdk";
 import {
   computeLeaf,
@@ -18,7 +19,8 @@ import {
   type PasskeyAssertionInput,
   SlidingWindowRateLimiter,
 } from "../services/auth.js";
-import { buildProductionBatch } from "../services/merkle.js";
+import { buildProductionBatch, decryptSecret, encryptSecret } from "../services/merkle.js";
+import { verifyNtag424Sun } from "../services/nfc.js";
 import { formatPrintableExport, toCsvExport } from "../services/qr.js";
 import type { RelayerService } from "../services/relayer.js";
 import {
@@ -58,6 +60,50 @@ function getCallerIp(c: Context): string {
 function anonymizeAddress(addr: string): string {
   if (addr.length <= 10) return addr;
   return `${addr.slice(0, 5)}...${addr.slice(-4)}`;
+}
+
+function computeUnitVerifyState(
+  unit: UnitRecord,
+  batch: { recalled: boolean } | null,
+  nowSec: number,
+): {
+  effectiveStatus: UnitRecord["status"];
+  warrantyValid: boolean;
+  verifyState: string;
+} {
+  const recalled = Boolean(batch?.recalled);
+  const effectiveStatus = recalled && unit.status === "Active" ? "Recalled" : unit.status;
+  const warrantyValid =
+    !recalled && effectiveStatus === "Active" && nowSec <= unit.warrantyExpiry;
+  const verifyState =
+    effectiveStatus === "Recalled"
+      ? "Recalled"
+      : effectiveStatus === "Flagged"
+        ? "Flagged"
+        : effectiveStatus === "Retired"
+          ? "Retired"
+          : unit.duplicateAttempts > 0
+            ? "AlreadyClaimedWarning"
+            : "AuthenticActive";
+  return { effectiveStatus, warrantyValid, verifyState };
+}
+
+function renderMarketplaceBadgeSvg(unitId: string, status: string): string {
+  const color =
+    status === "AuthenticActive"
+      ? "#16a34a"
+      : status === "Recalled" || status === "Flagged"
+        ? "#dc2626"
+        : "#d97706";
+  const shortId = `${unitId.slice(0, 6)}...${unitId.slice(-4)}`;
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="32" role="img" aria-label="Veritag: ${status}">`,
+    `<rect width="240" height="32" rx="6" fill="#0f172a"/>`,
+    `<rect x="108" width="132" height="32" rx="6" fill="${color}"/>`,
+    `<text x="12" y="21" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" font-weight="600">Veritag ${shortId}</text>`,
+    `<text x="118" y="21" fill="#ffffff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" font-weight="700">${status}</text>`,
+    `</svg>`,
+  ].join("");
 }
 
 export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVariables }> {
@@ -112,6 +158,41 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     return async (c: Context<{ Variables: AppVariables }>, next: () => Promise<void>) => {
       const caller = c.get("callerAccount") || getCallerIp(c);
       const decision = deps.rateLimiter.check(`${bucketPrefix}:${caller}`);
+      c.header("X-RateLimit-Limit", String(decision.limit));
+      c.header("X-RateLimit-Remaining", String(decision.remaining));
+      c.header("X-RateLimit-Reset", String(decision.resetAtSec));
+      if (!decision.allowed) {
+        return c.json({ error: "RateLimitExceeded" }, 429);
+      }
+      await next();
+    };
+  };
+
+  const optionalPartnerAuth = (bucketPrefix: string) => {
+    return async (c: Context<{ Variables: AppVariables }>, next: () => Promise<void>) => {
+      const rawKey = c.req.header("x-api-key")?.trim();
+      if (rawKey) {
+        const keyHash = sha256(rawKey).toString("hex");
+        const apiKey = await deps.repo.getApiKeyByHash(keyHash);
+        if (!apiKey || !apiKey.active) {
+          return c.json({ error: "InvalidApiKey" }, 401);
+        }
+        const decision = deps.rateLimiter.check(
+          `${bucketPrefix}:partner:${apiKey.id}`,
+          Date.now(),
+          apiKey.rateLimitPerMin,
+        );
+        c.header("X-RateLimit-Limit", String(decision.limit));
+        c.header("X-RateLimit-Remaining", String(decision.remaining));
+        c.header("X-RateLimit-Reset", String(decision.resetAtSec));
+        if (!decision.allowed) {
+          return c.json({ error: "RateLimitExceeded" }, 429);
+        }
+        await next();
+        return;
+      }
+
+      const decision = deps.rateLimiter.check(`${bucketPrefix}:${getCallerIp(c)}`);
       c.header("X-RateLimit-Limit", String(decision.limit));
       c.header("X-RateLimit-Remaining", String(decision.remaining));
       c.header("X-RateLimit-Reset", String(decision.resetAtSec));
@@ -1340,6 +1421,394 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     async (c) => {
       const report = await deps.ttlWorker.runSweep();
       return c.json(report);
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // NFC Signed-Counter Tags (NTAG 424 DNA SUN)
+  // ---------------------------------------------------------------------------
+
+  router.post("/brands/nfc/provision", requireAuth, rateLimitWrite("brand-write"), async (c) => {
+    const caller = c.get("callerAccount");
+    const brand = await deps.repo.getBrand(caller);
+    if (!brand) {
+      return c.json({ error: "BrandNotFound" }, 404);
+    }
+    if (!brand.verified) {
+      return c.json({ error: "BrandNotVerified" }, 403);
+    }
+
+    const schema = z.object({
+      tagUid: z.string().regex(/^[0-9a-fA-F]{14}$/, "7-byte hex UID required"),
+      unitId: z.string().regex(/^[0-9a-fA-F]{64}$/, "32-byte hex unitId required"),
+      aesKeyHex: z.string().regex(/^[0-9a-fA-F]{32}$/, "16-byte hex AES-128 key required"),
+      initialCounter: z.number().int().min(0).max(0xffffff).default(0),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: "Invalid NFC provision payload", details: parsed.error.flatten() }, 400);
+    }
+
+    const unit = await deps.repo.getUnit(parsed.data.unitId);
+    if (unit && unit.brand !== caller) {
+      return c.json({ error: "NotAuthorized" }, 403);
+    }
+
+    const tagUid = parsed.data.tagUid.toLowerCase();
+    const encryptedAesKey = encryptSecret(
+      parsed.data.aesKeyHex.toLowerCase(),
+      deps.config.batchEncryptionKey,
+    );
+    const updatedAt = new Date().toISOString();
+    await deps.repo.upsertNfcTag({
+      tagUid,
+      unitId: parsed.data.unitId,
+      brand: caller,
+      encryptedAesKey,
+      lastCounter: parsed.data.initialCounter,
+      updatedAt,
+    });
+
+    return c.json(
+      {
+        tagUid,
+        unitId: parsed.data.unitId,
+        brand: caller,
+        lastCounter: parsed.data.initialCounter,
+        updatedAt,
+      },
+      201,
+    );
+  });
+
+  router.get("/verify/nfc", async (c) => {
+    const piccDataHex = (c.req.query("picc_data") ?? "").trim().toLowerCase();
+    const cmacHex = (c.req.query("cmac") ?? "").trim().toLowerCase();
+    const uidParam = (c.req.query("uid") ?? "").trim().toLowerCase();
+
+    if (!/^[0-9a-f]{32}$/.test(piccDataHex) || !/^[0-9a-f]{16}$/.test(cmacHex)) {
+      return c.json({ error: "InvalidNfcParameters", authentic: false }, 400);
+    }
+
+    let matchedTag = uidParam ? await deps.repo.getNfcTag(uidParam) : null;
+    let matchedAesKeyHex: string | null = null;
+
+    if (matchedTag) {
+      matchedAesKeyHex = decryptSecret(matchedTag.encryptedAesKey, deps.config.batchEncryptionKey);
+    } else if (!uidParam) {
+      const candidates = await deps.repo.listNfcTags();
+      for (const candidate of candidates) {
+        try {
+          const aesKeyHex = decryptSecret(candidate.encryptedAesKey, deps.config.batchEncryptionKey);
+          const check = verifyNtag424Sun({
+            piccDataHex,
+            cmacHex,
+            aesKeyHex,
+            lastCounter: -1,
+          });
+          if (check.uid === candidate.tagUid) {
+            matchedTag = candidate;
+            matchedAesKeyHex = aesKeyHex;
+            break;
+          }
+        } catch {
+          // Try next tag key
+        }
+      }
+    }
+
+    if (!matchedTag || !matchedAesKeyHex) {
+      return c.json({ error: "NfcTagNotFound", authentic: false }, 404);
+    }
+
+    let result: ReturnType<typeof verifyNtag424Sun>;
+    try {
+      result = verifyNtag424Sun({
+        piccDataHex,
+        cmacHex,
+        aesKeyHex: matchedAesKeyHex,
+        lastCounter: matchedTag.lastCounter,
+      });
+    } catch {
+      return c.json({ error: "InvalidNfcPayload", authentic: false }, 400);
+    }
+
+    if (!result.valid) {
+      if (result.replayed) {
+        return c.json(
+          {
+            error: "ClonedTagSuspected",
+            status: "ClonedTagSuspected",
+            authentic: false,
+            tagUid: matchedTag.tagUid,
+            counter: result.counter,
+            lastCounter: matchedTag.lastCounter,
+          },
+          409,
+        );
+      }
+      return c.json(
+        {
+          error: result.reason ?? "InvalidNfcSignature",
+          status: "InvalidSignature",
+          authentic: false,
+          tagUid: matchedTag.tagUid,
+        },
+        400,
+      );
+    }
+
+    const advance = await deps.repo.advanceNfcCounter(matchedTag.tagUid, result.counter);
+    if (!advance.updated) {
+      return c.json(
+        {
+          error: "ClonedTagSuspected",
+          status: "ClonedTagSuspected",
+          authentic: false,
+          tagUid: matchedTag.tagUid,
+          counter: result.counter,
+          lastCounter: advance.previousCounter,
+        },
+        409,
+      );
+    }
+
+    const [unit, brand] = await Promise.all([
+      deps.repo.getUnit(matchedTag.unitId),
+      deps.repo.getBrand(matchedTag.brand),
+    ]);
+    const batch = unit ? await deps.repo.getBatch(unit.brand, unit.batchId) : null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const unitState = unit ? computeUnitVerifyState(unit, batch, nowSec) : null;
+
+    return c.json({
+      authentic: unitState ? unitState.effectiveStatus !== "Flagged" : true,
+      status: unitState ? unitState.verifyState : "Authentic",
+      tagUid: matchedTag.tagUid,
+      unitId: matchedTag.unitId,
+      brand: {
+        address: matchedTag.brand,
+        domain: brand?.domain ?? null,
+        verified: Boolean(brand?.verified),
+      },
+      counter: result.counter,
+      ...(unitState && unit
+        ? {
+            unit: {
+              status: unitState.effectiveStatus,
+              warrantyValid: unitState.warrantyValid,
+              warrantyExpiry: unit.warrantyExpiry,
+            },
+          }
+        : {}),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Marketplace Bulk Verification, Embeddable Badge & Partner API Keys
+  // ---------------------------------------------------------------------------
+
+  router.post(
+    "/marketplace/api-keys",
+    requireAuth,
+    requireAdmin,
+    rateLimitWrite("marketplace-admin"),
+    async (c) => {
+      const schema = z.object({
+        id: z.string().min(3).max(128).optional(),
+        partnerName: z.string().min(2).max(128),
+        rateLimitPerMin: z.number().int().min(1).max(10_000).default(120),
+        apiKey: z.string().min(16).max(256).optional(),
+      });
+      const parsed = schema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Invalid API key payload", details: parsed.error.flatten() }, 400);
+      }
+
+      const rawKey = parsed.data.apiKey ?? `vt_live_${randomBytes(24).toString("hex")}`;
+      const id = parsed.data.id ?? randomUUID();
+      const keyHash = sha256(rawKey).toString("hex");
+      const createdAt = new Date().toISOString();
+
+      await deps.repo.upsertApiKey({
+        id,
+        keyHash,
+        partnerName: parsed.data.partnerName,
+        rateLimitPerMin: parsed.data.rateLimitPerMin,
+        active: true,
+        createdAt,
+      });
+
+      return c.json(
+        {
+          id,
+          partnerName: parsed.data.partnerName,
+          rateLimitPerMin: parsed.data.rateLimitPerMin,
+          apiKey: rawKey,
+          createdAt,
+        },
+        201,
+      );
+    },
+  );
+
+  router.post(
+    "/marketplace/verify-batch",
+    optionalPartnerAuth("marketplace-batch"),
+    async (c) => {
+      const entrySchema = z.union([
+        z.object({ unitId: z.string().length(64) }),
+        z.object({
+          brand: z.string().min(56),
+          batchId: z.string().length(64),
+          serial: z.string().min(1),
+        }),
+      ]);
+      const schema = z.object({
+        items: z.array(entrySchema).min(1).max(100),
+      });
+      const parsed = schema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Invalid verify-batch payload", details: parsed.error.flatten() }, 400);
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const results = await Promise.all(
+        parsed.data.items.map(async (entry) => {
+          let unitId: string;
+          let serialHashHex: string | null = null;
+          if ("unitId" in entry) {
+            unitId = entry.unitId;
+          } else {
+            try {
+              const batchIdBuf = hexToBytes32(entry.batchId);
+              const serialHashBuf = computeSerialHash(entry.serial);
+              serialHashHex = serialHashBuf.toString("hex");
+              unitId = computeUnitId(entry.brand, batchIdBuf, serialHashBuf).toString("hex");
+            } catch {
+              return {
+                unitId: null,
+                status: "Invalid",
+                authentic: false,
+                brandVerified: false,
+                recalled: false,
+                warrantyValid: false,
+                warrantyExpiry: null,
+              };
+            }
+          }
+
+          const unit = await deps.repo.getUnit(unitId);
+          if (unit) {
+            const [batch, brand] = await Promise.all([
+              deps.repo.getBatch(unit.brand, unit.batchId),
+              deps.repo.getBrand(unit.brand),
+            ]);
+            const { effectiveStatus, warrantyValid, verifyState } = computeUnitVerifyState(
+              unit,
+              batch,
+              nowSec,
+            );
+            return {
+              unitId,
+              status: verifyState,
+              authentic: effectiveStatus !== "Flagged",
+              brandVerified: Boolean(brand?.verified),
+              recalled: Boolean(batch?.recalled || effectiveStatus === "Recalled"),
+              warrantyValid,
+              warrantyExpiry: unit.warrantyExpiry,
+            };
+          }
+
+          if (!("unitId" in entry) && serialHashHex) {
+            const [batch, brand, provision] = await Promise.all([
+              deps.repo.getBatch(entry.brand, entry.batchId),
+              deps.repo.getBrand(entry.brand),
+              deps.repo.getBatchUnitBySerialHash(entry.brand, entry.batchId, serialHashHex),
+            ]);
+            if (batch && provision) {
+              return {
+                unitId,
+                status: batch.recalled ? "Recalled" : "AuthenticInactive",
+                authentic: true,
+                brandVerified: Boolean(brand?.verified),
+                recalled: batch.recalled,
+                warrantyValid: false,
+                warrantyExpiry: null,
+              };
+            }
+          }
+
+          return {
+            unitId,
+            status: "Unknown",
+            authentic: false,
+            brandVerified: false,
+            recalled: false,
+            warrantyValid: false,
+            warrantyExpiry: null,
+          };
+        }),
+      );
+
+      return c.json({ count: results.length, results });
+    },
+  );
+
+  router.get(
+    "/marketplace/badge/:unitId",
+    optionalPartnerAuth("marketplace-badge"),
+    async (c) => {
+      const unitId = c.req.param("unitId");
+      const format = (c.req.query("format") ?? "json").toLowerCase();
+      if (format !== "json" && format !== "svg") {
+        return c.json({ error: "Invalid badge format; expected json or svg" }, 400);
+      }
+
+      const unit = await deps.repo.getUnit(unitId);
+      if (!unit) {
+        return c.json({ error: "UnitNotFound" }, 404);
+      }
+
+      const [batch, brand] = await Promise.all([
+        deps.repo.getBatch(unit.brand, unit.batchId),
+        deps.repo.getBrand(unit.brand),
+      ]);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const { effectiveStatus, warrantyValid, verifyState } = computeUnitVerifyState(
+        unit,
+        batch,
+        nowSec,
+      );
+
+      const payload = {
+        unitId,
+        status: verifyState,
+        authentic: effectiveStatus !== "Flagged",
+        brandVerified: Boolean(brand?.verified),
+        recalled: Boolean(batch?.recalled || effectiveStatus === "Recalled"),
+        warrantyValid,
+        warrantyExpiry: unit.warrantyExpiry,
+      };
+      const etag = `"${sha256(JSON.stringify({ ...payload, format })).toString("hex").slice(0, 32)}"`;
+      const cacheControl = "public, max-age=60, stale-while-revalidate=300";
+
+      c.header("Cache-Control", cacheControl);
+      c.header("ETag", etag);
+
+      if (c.req.header("if-none-match") === etag) {
+        return c.body(null, 304);
+      }
+
+      if (format === "svg") {
+        return c.text(renderMarketplaceBadgeSvg(unitId, verifyState), 200, {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": cacheControl,
+          ETag: etag,
+        });
+      }
+
+      return c.json(payload);
     },
   );
 

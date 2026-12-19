@@ -49,6 +49,8 @@ const openapiSpec = {
     { name: "Auth",                  description: "SEP-10 Ed25519 and Passkey (secp256r1) authentication" },
     { name: "Passkey Wallets",       description: "Smart wallet factory and credential lookup" },
     { name: "Files",                 description: "Content-addressed document upload and download" },
+    { name: "NFC",                   description: "NTAG 424 DNA SUN signed-counter tag provisioning and verification" },
+    { name: "Marketplace",           description: "Bulk resale verification, embeddable badges, and partner API keys" },
   ],
 
   // -------------------------------------------------------------------------
@@ -61,6 +63,12 @@ const openapiSpec = {
         scheme: "bearer",
         bearerFormat: "JWT",
         description: "HS256 JWT obtained from POST /v1/auth/verify",
+      },
+      ApiKeyAuth: {
+        type: "apiKey",
+        in: "header",
+        name: "X-API-Key",
+        description: "Optional marketplace partner API key for higher rate limits",
       },
     },
     schemas: {
@@ -1050,6 +1058,139 @@ const openapiSpec = {
               },
             },
           },
+        },
+      },
+    },
+    "/v1/brands/nfc/provision": {
+      post: {
+        tags: ["NFC"],
+        summary: "Provision an NTAG 424 DNA SUN tag for a unit",
+        security: [{ BearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["tagUid", "unitId", "aesKeyHex"],
+                properties: {
+                  tagUid: { type: "string", pattern: "^[0-9a-fA-F]{14}$" },
+                  unitId: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
+                  aesKeyHex: { type: "string", pattern: "^[0-9a-fA-F]{32}$" },
+                  initialCounter: { type: "integer", minimum: 0, default: 0 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "201": { description: "NFC tag provisioned" },
+          "400": { description: "Invalid payload" },
+          "403": { description: "Brand not verified or unauthorized" },
+        },
+      },
+    },
+    "/v1/verify/nfc": {
+      get: {
+        tags: ["NFC"],
+        summary: "Verify NTAG 424 DNA SUN picc_data and truncated AES-128-CMAC",
+        parameters: [
+          { name: "picc_data", in: "query", required: true, schema: { type: "string", minLength: 32, maxLength: 32 } },
+          { name: "cmac", in: "query", required: true, schema: { type: "string", minLength: 16, maxLength: 16 } },
+          { name: "uid", in: "query", required: false, schema: { type: "string", minLength: 14, maxLength: 14 } },
+        ],
+        responses: {
+          "200": { description: "NFC tag verified and monotonic counter advanced" },
+          "400": { description: "Invalid parameters or CMAC signature" },
+          "404": { description: "NFC tag not found" },
+          "409": { description: "ClonedTagSuspected (counter replay detected)" },
+        },
+      },
+    },
+    "/v1/marketplace/api-keys": {
+      post: {
+        tags: ["Marketplace"],
+        summary: "Create or update a marketplace partner API key (admin only)",
+        security: [{ BearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["partnerName"],
+                properties: {
+                  partnerName: { type: "string" },
+                  rateLimitPerMin: { type: "integer", minimum: 1, maximum: 10000, default: 120 },
+                  apiKey: { type: "string", minLength: 16 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "201": { description: "Partner API key created" },
+          "403": { description: "Admin access required" },
+        },
+      },
+    },
+    "/v1/marketplace/verify-batch": {
+      post: {
+        tags: ["Marketplace"],
+        summary: "Bulk verify up to 100 units without incrementing consumer scanCount",
+        security: [{ ApiKeyAuth: [] }, {}],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["items"],
+                properties: {
+                  items: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 100,
+                    items: {
+                      oneOf: [
+                        { type: "object", required: ["unitId"], properties: { unitId: { type: "string" } } },
+                        {
+                          type: "object",
+                          required: ["brand", "batchId", "serial"],
+                          properties: {
+                            brand: { type: "string" },
+                            batchId: { type: "string" },
+                            serial: { type: "string" },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "Bulk verification results" },
+          "401": { description: "Invalid X-API-Key" },
+          "429": { description: "Partner rate limit exceeded" },
+        },
+      },
+    },
+    "/v1/marketplace/badge/{unitId}": {
+      get: {
+        tags: ["Marketplace"],
+        summary: "Get cacheable JSON or SVG authenticity badge for a unit",
+        security: [{ ApiKeyAuth: [] }, {}],
+        parameters: [
+          { name: "unitId", in: "path", required: true, schema: { type: "string" } },
+          { name: "format", in: "query", required: false, schema: { type: "string", enum: ["json", "svg"], default: "json" } },
+        ],
+        responses: {
+          "200": { description: "Cacheable authenticity badge (JSON or SVG)" },
+          "304": { description: "Not Modified (ETag matched)" },
+          "404": { description: "Unit not found" },
         },
       },
     },

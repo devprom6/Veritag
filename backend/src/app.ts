@@ -54,7 +54,7 @@ export function createApp(options: CreateAppOptions = {}): Hono {
     cors({
       origin: "*",
       allowMethods: ["GET", "POST", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
+      allowHeaders: ["Content-Type", "Authorization", "X-API-Key"],
     }),
   );
 

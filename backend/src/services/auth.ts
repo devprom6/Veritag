@@ -598,15 +598,16 @@ export class SlidingWindowRateLimiter {
     this.windowMs = windowMs;
   }
 
-  check(key: string, nowMs = Date.now()): RateLimitDecision {
+  check(key: string, nowMs = Date.now(), maxHitsOverride?: number): RateLimitDecision {
+    const limit = maxHitsOverride ?? this.maxHits;
     const cutoff = nowMs - this.windowMs;
     const existing = (this.hits.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (existing.length >= this.maxHits) {
+    if (existing.length >= limit) {
       this.hits.set(key, existing);
       const oldest = existing[0] ?? nowMs;
       return {
         allowed: false,
-        limit: this.maxHits,
+        limit,
         remaining: 0,
         resetAtSec: Math.ceil((oldest + this.windowMs) / 1000),
       };
@@ -616,8 +617,8 @@ export class SlidingWindowRateLimiter {
     const oldest = existing[0] ?? nowMs;
     return {
       allowed: true,
-      limit: this.maxHits,
-      remaining: Math.max(0, this.maxHits - existing.length),
+      limit,
+      remaining: Math.max(0, limit - existing.length),
       resetAtSec: Math.ceil((oldest + this.windowMs) / 1000),
     };
   }

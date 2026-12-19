@@ -213,3 +213,25 @@ CREATE TABLE IF NOT EXISTS unit_provenance_edges (
 
 CREATE INDEX IF NOT EXISTS idx_unit_provenance_edges_unit_id
   ON unit_provenance_edges(unit_id, block_time ASC);
+
+CREATE TABLE IF NOT EXISTS nfc_tags (
+  tag_uid TEXT PRIMARY KEY,
+  unit_id TEXT NOT NULL,
+  brand TEXT NOT NULL,
+  encrypted_aes_key TEXT NOT NULL,
+  last_counter BIGINT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_nfc_tags_unit_id ON nfc_tags(unit_id);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  key_hash TEXT NOT NULL UNIQUE,
+  partner_name TEXT NOT NULL,
+  rate_limit_per_min INTEGER NOT NULL DEFAULT 120,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_key_hash ON api_keys(key_hash);
