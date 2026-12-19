@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { type BatchCommitPayload } from "@/components/BatchUploadWizard";
+import { BatchUploadWizard, type BatchCommitPayload } from "@/components/BatchUploadWizard";
 import { MetricCardSkeleton } from "@/components/MetricCardSkeleton";
 import { QrCodeCard } from "@/components/QrCodeCard";
 import { QrPrintPreviewModal, type PrintableTagRow } from "@/components/QrPrintPreviewModal";
@@ -46,6 +46,7 @@ export default function BrandDashboardPage() {
   const [productSku, setProductSku] = useState("Chronos Diver 300M");
   const [notice, setNotice] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [batchMode, setBatchMode] = useState<"quick" | "csv">("quick");
 
   const loadBrandState = useCallback(async (token: string) => {
     setIsLoading(true);
@@ -278,9 +279,10 @@ export default function BrandDashboardPage() {
       .join("");
 
     if (session?.token) {
+      let res: Response;
       try {
         const signedTxXdr = await signContractAction("commit_batch");
-        await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/brands/batches`, {
+        res = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/brands/batches`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -296,7 +298,15 @@ export default function BrandDashboardPage() {
           }),
         });
       } catch {
-        // Offline fallback
+        // Offline fallback when API server is unreachable
+        res = new Response(null, { status: 0 });
+      }
+
+      if (res.status !== 0 && !res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        const errMessage = errBody.error ?? `Server rejected batch (${res.status} ${res.statusText})`;
+        setNotice(`Batch commit failed: ${errMessage}`);
+        throw new Error(errMessage);
       }
     }
 
@@ -459,68 +469,105 @@ export default function BrandDashboardPage() {
 
       <div className="grid gap-8 lg:grid-cols-12">
         <div className="lg:col-span-4 space-y-6">
-          <form
-            onSubmit={handleCommitBatch}
-            className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4"
+          <div
+            role="tablist"
+            aria-label="Batch creation mode"
+            className="grid grid-cols-2 gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1"
           >
-            <h2 className="text-base font-bold text-slate-900">Commit New Production Batch</h2>
-            <div>
-              <label className="block text-xs font-semibold uppercase text-slate-600">
-                Batch Lot Code
-              </label>
-              <input
-                type="text"
-                required
-                value={batchCode}
-                onChange={(e) => setBatchCode(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold uppercase text-slate-600">
-                Product Model / Metadata
-              </label>
-              <input
-                type="text"
-                required
-                value={productSku}
-                onChange={(e) => setProductSku(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={batchMode === "quick"}
+              onClick={() => setBatchMode("quick")}
+              className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                batchMode === "quick"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Quick Generate
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={batchMode === "csv"}
+              onClick={() => setBatchMode("csv")}
+              className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                batchMode === "csv"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              CSV / JSON Batch Upload
+            </button>
+          </div>
+
+          {batchMode === "quick" ? (
+            <form
+              onSubmit={handleCommitBatch}
+              className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4"
+            >
+              <h2 className="text-base font-bold text-slate-900">Commit New Production Batch</h2>
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-600">Units</label>
+                <label className="block text-xs font-semibold uppercase text-slate-600">
+                  Batch Lot Code
+                </label>
                 <input
-                  type="number"
-                  min={1}
-                  max={50000}
-                  value={unitCount}
-                  onChange={(e) => setUnitCount(Number(e.target.value))}
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  type="text"
+                  required
+                  value={batchCode}
+                  onChange={(e) => setBatchCode(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm"
                 />
               </div>
               <div>
                 <label className="block text-xs font-semibold uppercase text-slate-600">
-                  Warranty (Mo)
+                  Product Model / Metadata
                 </label>
                 <input
-                  type="number"
-                  min={0}
-                  max={240}
-                  value={warrantyMonths}
-                  onChange={(e) => setWarrantyMonths(Number(e.target.value))}
+                  type="text"
+                  required
+                  value={productSku}
+                  onChange={(e) => setProductSku(e.target.value)}
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
-            </div>
-            <button
-              type="submit"
-              className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
-            >
-              Generate Merkle Root &amp; Commit
-            </button>
-          </form>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold uppercase text-slate-600">Units</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50000}
+                    value={unitCount}
+                    onChange={(e) => setUnitCount(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold uppercase text-slate-600">
+                    Warranty (Mo)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={240}
+                    value={warrantyMonths}
+                    onChange={(e) => setWarrantyMonths(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="w-full rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+              >
+                Generate Merkle Root &amp; Commit
+              </button>
+            </form>
+          ) : (
+            <BatchUploadWizard onCommit={handleCsvWizardCommit} />
+          )}
 
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
             <h2 className="text-base font-bold text-slate-900">

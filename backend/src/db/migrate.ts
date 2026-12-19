@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { loadConfig } from "../config.js";
@@ -9,28 +9,70 @@ export interface MigrationResult {
   version: string;
   checksum: string;
   applied: boolean;
+  migrations?: Array<{
+    version: string;
+    checksum: string;
+    applied: boolean;
+  }>;
 }
 
-const DEFAULT_MIGRATION_VERSION = "001_initial_schema";
+export interface MigrationStatusEntry {
+  version: string;
+  checksum: string;
+  status: "applied" | "pending" | "drifted";
+  appliedAt: string | null;
+}
+
+export function resolveDefaultMigrationsDir(): string {
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  return join(currentDir, "migrations");
+}
 
 export function resolveDefaultSchemaPath(): string {
-  const currentDir = dirname(fileURLToPath(import.meta.url));
-  return join(currentDir, "schema.sql");
+  return join(resolveDefaultMigrationsDir(), "001_initial_schema.sql");
+}
+
+interface MigrationFile {
+  version: string;
+  sql: string;
+  checksum: string;
+}
+
+function loadMigrationFiles(migrationsDirOrFile: string): MigrationFile[] {
+  const stats = statSync(migrationsDirOrFile);
+  const files = stats.isDirectory()
+    ? readdirSync(migrationsDirOrFile)
+        .filter((name) => name.endsWith(".sql"))
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        .map((name) => join(migrationsDirOrFile, name))
+    : [migrationsDirOrFile];
+
+  if (files.length === 0) {
+    throw new Error(`No .sql migration files found in ${migrationsDirOrFile}`);
+  }
+
+  return files.map((filePath) => {
+    const sql = readFileSync(filePath, "utf8");
+    const checksum = createHash("sha256").update(sql).digest("hex");
+    const version = basename(filePath, ".sql");
+    return { version, sql, checksum };
+  });
 }
 
 /**
- * Applies `schema.sql` idempotently inside a PostgreSQL transaction and records
- * the applied SHA-256 checksum in `schema_migrations`.
+ * Applies ordered `.sql` migrations from `src/db/migrations/` idempotently inside a
+ * PostgreSQL transaction, recording each version + SHA-256 checksum in `schema_migrations`
+ * and failing if an already-applied migration's checksum has drifted.
  */
 export async function runDatabaseMigrations(
   databaseUrlOrPool: string | pg.Pool,
-  schemaPath = resolveDefaultSchemaPath(),
+  migrationsDirOrFile = resolveDefaultMigrationsDir(),
 ): Promise<MigrationResult> {
   const ownsPool = typeof databaseUrlOrPool === "string";
   const pool = ownsPool ? new pg.Pool({ connectionString: databaseUrlOrPool }) : databaseUrlOrPool;
 
-  const sql = readFileSync(schemaPath, "utf8");
-  const checksum = createHash("sha256").update(sql).digest("hex");
+  const migrationFiles = loadMigrationFiles(migrationsDirOrFile);
+  const results: Array<{ version: string; checksum: string; applied: boolean }> = [];
 
   try {
     const client = await pool.connect();
@@ -44,37 +86,50 @@ export async function runDatabaseMigrations(
          )`,
       );
 
-      const existing = await client.query(
-        `SELECT checksum FROM schema_migrations WHERE version = $1`,
-        [DEFAULT_MIGRATION_VERSION],
-      );
-      const existingChecksum = existing.rows[0]?.checksum
-        ? String(existing.rows[0].checksum)
-        : null;
+      for (const migration of migrationFiles) {
+        const existing = await client.query(
+          `SELECT checksum FROM schema_migrations WHERE version = $1`,
+          [migration.version],
+        );
+        const existingChecksum = existing.rows[0]?.checksum
+          ? String(existing.rows[0].checksum)
+          : null;
 
-      if (existingChecksum === checksum) {
-        await client.query("COMMIT");
-        return {
-          version: DEFAULT_MIGRATION_VERSION,
-          checksum,
-          applied: false,
-        };
+        if (existingChecksum !== null) {
+          if (existingChecksum !== migration.checksum) {
+            throw new Error(
+              `Migration checksum drift detected for ${migration.version}: expected ${existingChecksum}, got ${migration.checksum}`,
+            );
+          }
+          results.push({
+            version: migration.version,
+            checksum: migration.checksum,
+            applied: false,
+          });
+          continue;
+        }
+
+        await client.query(migration.sql);
+        await client.query(
+          `INSERT INTO schema_migrations (version, checksum, applied_at)
+           VALUES ($1, $2, NOW())`,
+          [migration.version, migration.checksum],
+        );
+        results.push({
+          version: migration.version,
+          checksum: migration.checksum,
+          applied: true,
+        });
       }
 
-      await client.query(sql);
-      await client.query(
-        `INSERT INTO schema_migrations (version, checksum, applied_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (version) DO UPDATE
-         SET checksum = EXCLUDED.checksum, applied_at = NOW()`,
-        [DEFAULT_MIGRATION_VERSION, checksum],
-      );
       await client.query("COMMIT");
 
+      const last = results[results.length - 1]!;
       return {
-        version: DEFAULT_MIGRATION_VERSION,
-        checksum,
-        applied: true,
+        version: last.version,
+        checksum: last.checksum,
+        applied: results.some((r) => r.applied),
+        migrations: results,
       };
     } catch (err) {
       await client.query("ROLLBACK");
@@ -82,6 +137,62 @@ export async function runDatabaseMigrations(
     } finally {
       client.release();
     }
+  } finally {
+    if (ownsPool) {
+      await pool.end();
+    }
+  }
+}
+
+/**
+ * Inspects `schema_migrations` against the local migrations directory and returns
+ * the status (`applied`, `pending`, or `drifted`) of each migration.
+ */
+export async function getMigrationStatus(
+  databaseUrlOrPool: string | pg.Pool,
+  migrationsDirOrFile = resolveDefaultMigrationsDir(),
+): Promise<MigrationStatusEntry[]> {
+  const ownsPool = typeof databaseUrlOrPool === "string";
+  const pool = ownsPool ? new pg.Pool({ connectionString: databaseUrlOrPool }) : databaseUrlOrPool;
+  const migrationFiles = loadMigrationFiles(migrationsDirOrFile);
+
+  try {
+    const appliedMap = new Map<string, { checksum: string; appliedAt: string | null }>();
+    try {
+      const res = await pool.query(
+        `SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version ASC`,
+      );
+      for (const row of res.rows) {
+        appliedMap.set(String(row.version), {
+          checksum: String(row.checksum),
+          appliedAt: row.applied_at ? new Date(row.applied_at).toISOString() : null,
+        });
+      }
+    } catch (err) {
+      // schema_migrations may not exist yet on a fresh database (PostgreSQL 42P01)
+      const pgCode = (err as { code?: string }).code;
+      if (pgCode !== "42P01") {
+        throw err;
+      }
+    }
+
+    return migrationFiles.map((m) => {
+      const applied = appliedMap.get(m.version);
+      if (!applied) {
+        return {
+          version: m.version,
+          checksum: m.checksum,
+          status: "pending",
+          appliedAt: null,
+        };
+      }
+      return {
+        version: m.version,
+        checksum: m.checksum,
+        status: applied.checksum === m.checksum ? "applied" : "drifted",
+        appliedAt: applied.appliedAt,
+      };
+    });
   } finally {
     if (ownsPool) {
       await pool.end();
@@ -190,14 +301,34 @@ if (isMainModule) {
         console.error("VACUUM ANALYZE failed:", err);
         process.exitCode = 1;
       });
+  } else if (argv.includes("--status") || argv.includes("db:migrate:status")) {
+    getMigrationStatus(config.databaseUrl)
+      .then((entries) => {
+        for (const entry of entries) {
+          const timeInfo = entry.appliedAt ? ` (applied at ${entry.appliedAt})` : "";
+          console.log(
+            `[${entry.status.toUpperCase()}] ${entry.version} (${entry.checksum.slice(0, 12)}...)${timeInfo}`,
+          );
+        }
+        if (entries.some((e) => e.status === "drifted")) {
+          process.exitCode = 1;
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to check migration status:", err);
+        process.exitCode = 1;
+      });
   } else {
     runDatabaseMigrations(config.databaseUrl)
       .then((res) => {
-        console.log(
-          res.applied
-            ? `Applied migration ${res.version} (checksum ${res.checksum.slice(0, 12)}...)`
-            : `Migration ${res.version} already up to date (checksum ${res.checksum.slice(0, 12)}...)`,
-        );
+        const list = res.migrations ?? [res];
+        for (const m of list) {
+          console.log(
+            m.applied
+              ? `Applied migration ${m.version} (checksum ${m.checksum.slice(0, 12)}...)`
+              : `Migration ${m.version} already up to date (checksum ${m.checksum.slice(0, 12)}...)`,
+          );
+        }
       })
       .catch((err) => {
         console.error("Database migration failed:", err);

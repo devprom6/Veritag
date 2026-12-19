@@ -2,6 +2,7 @@ import {
   Account,
   Contract,
   Keypair,
+  Operation,
   StrKey,
   TransactionBuilder,
   type xdr,
@@ -15,6 +16,7 @@ export type VerificationStatus =
   | "Flagged"
   | "Recalled"
   | "Retired"
+  | "Archived"
   | "Unknown";
 
 export interface VerificationSummary {
@@ -46,6 +48,8 @@ export interface VerificationSummary {
   suspiciousScanVolume: boolean;
   contractId: string;
   ledgerSequence: number | null;
+  stateArchived?: boolean;
+  ttlLedger?: number | null;
   chainRpcSimulated?: boolean;
   source: "soroban-rpc+api" | "soroban-rpc-direct" | "demo-preview";
 }
@@ -268,6 +272,24 @@ function buildDemoSummary(brand: string, batch: string, serial: string): Verific
     };
   }
 
+  if (upper.includes("ARCHIVED")) {
+    return {
+      status: "Archived",
+      authentic: true,
+      unitId: "88bb99cc00dd11ee22ff33445566778899aabbccddeeff001122334455667788",
+      brand: baseBrand,
+      batch: baseBatch,
+      unit: null,
+      scanCount: 2,
+      suspiciousScanVolume: false,
+      contractId: PUBLIC_CONFIG.contractId,
+      ledgerSequence: null,
+      stateArchived: true,
+      ttlLedger: 0,
+      source: "demo-preview",
+    };
+  }
+
   return {
     status: "AuthenticInactive",
     authentic: true,
@@ -281,6 +303,71 @@ function buildDemoSummary(brand: string, batch: string, serial: string): Verific
     ledgerSequence: null,
     source: "demo-preview",
   };
+}
+
+/**
+ * Builds an unsigned Soroban `RestoreFootprintOp` transaction XDR so a connected wallet
+ * or fee-sponsoring backend can restore expired persistent contract state.
+ */
+export function buildRestoreFootprintTxXdr(callerAddress: string): string {
+  const sourceAddress = StrKey.isValidEd25519PublicKey(callerAddress)
+    ? callerAddress
+    : PASSKEY_SOURCE_FALLBACK;
+  const source = new Account(sourceAddress, "0");
+  const tx = new TransactionBuilder(source, {
+    fee: "10000",
+    networkPassphrase: PUBLIC_CONFIG.networkPassphrase,
+  })
+    .addOperation(Operation.restoreFootprint({}))
+    .setTimeout(300)
+    .build();
+  return tx.toXDR();
+}
+
+/**
+ * Triggers on-chain Soroban persistent state restoration via the Veritag sponsor/restore API.
+ */
+export async function restoreOnChainRecord(params: {
+  brand: string;
+  batchId: string;
+  serial: string;
+  unitId?: string;
+  callerAddress?: string;
+  signedTxXdr?: string;
+}): Promise<{ ok: boolean; txHash?: string; error?: string }> {
+  try {
+    const res = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      txHash?: string;
+      sponsoredTxHash?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error ?? `Restore failed (${res.status} ${res.statusText})`,
+      };
+    }
+    return {
+      ok: true,
+      txHash: data.txHash ?? data.sponsoredTxHash,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Unable to reach restore endpoint",
+    };
+  }
+}
+
+function isTtlExpired(ttlLedger: number | null | undefined, ledgerSequence: number | null): boolean {
+  if (typeof ttlLedger !== "number") return false;
+  if (ttlLedger <= 0) return true;
+  return ledgerSequence !== null && ttlLedger <= ledgerSequence;
 }
 
 export async function verifyProduct(
@@ -297,14 +384,58 @@ export async function verifyProduct(
       { cache: "no-store", signal: AbortSignal.timeout(2000) },
     );
     if (res.ok) {
-      const data = (await res.json()) as Omit<VerificationSummary, "ledgerSequence" | "source">;
+      const data = (await res.json()) as Omit<VerificationSummary, "ledgerSequence" | "source"> & {
+        archived?: boolean;
+      };
+      const [ledgerSequence, chainRpcSimulated] = await Promise.all([
+        ledgerPromise,
+        rpcSimPromise,
+      ]);
+      const stateArchived =
+        Boolean(data.stateArchived ?? data.archived) ||
+        data.status === "Archived" ||
+        isTtlExpired(data.ttlLedger, ledgerSequence);
+
+      return {
+        ...data,
+        status: stateArchived ? "Archived" : data.status,
+        stateArchived,
+        ttlLedger: data.ttlLedger ?? null,
+        ledgerSequence,
+        chainRpcSimulated,
+        source: "soroban-rpc+api",
+      };
+    }
+
+    const errBody = (await res.json().catch(() => null)) as {
+      stateArchived?: boolean;
+      archived?: boolean;
+      ttlLedger?: number;
+      error?: string;
+    } | null;
+    const isArchivedErr =
+      res.status === 410 ||
+      Boolean(errBody?.stateArchived ?? errBody?.archived) ||
+      (typeof errBody?.error === "string" && /archived|ttl/i.test(errBody.error));
+
+    if (isArchivedErr) {
       const [ledgerSequence, chainRpcSimulated] = await Promise.all([
         ledgerPromise,
         rpcSimPromise,
       ]);
       return {
-        ...data,
+        status: "Archived",
+        authentic: true,
+        unitId: "0".repeat(64),
+        brand: { address: brand, domain: null, verified: false },
+        batch: null,
+        unit: null,
+        scanCount: 0,
+        suspiciousScanVolume: false,
+        contractId: PUBLIC_CONFIG.contractId,
         ledgerSequence,
+        stateArchived: true,
+        ttlLedger: errBody?.ttlLedger ?? 0,
         chainRpcSimulated,
         source: "soroban-rpc+api",
       };
@@ -362,31 +493,50 @@ const DEMO_GS1_BRAND = "GB7TAYRUZGE6TVT7NHP5SMIZRNQA6PLM423EYISAOAP3MKYIQMVYP2JO
 const DEMO_GS1_BATCH = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
 
 /**
- * Validates standard GS1 GTIN lengths (GTIN-8, GTIN-12, GTIN-13, GTIN-14).
+ * Validates standard GS1 GTIN lengths (GTIN-8, GTIN-12, GTIN-13, GTIN-14)
+ * and verifies the GS1 Mod-10 check digit.
  */
 export function isValidGtinFormat(gtin: string): boolean {
-  return /^(\d{8}|\d{12}|\d{13}|\d{14})$/.test(gtin);
+  if (!/^(\d{8}|\d{12}|\d{13}|\d{14})$/.test(gtin)) {
+    return false;
+  }
+  const digits = gtin.split("").map((ch) => Number(ch));
+  const checkDigit = digits[digits.length - 1]!;
+  let sum = 0;
+  for (let i = digits.length - 2, posFromRight = 1; i >= 0; i--, posFromRight++) {
+    const weight = posFromRight % 2 === 1 ? 3 : 1;
+    sum += digits[i]! * weight;
+  }
+  const expectedCheckDigit = (10 - (sum % 10)) % 10;
+  return checkDigit === expectedCheckDigit;
 }
 
 /**
- * Resolves a GS1 Digital Link (/01/{gtin}/21/{serial}) to the corresponding Veritag
+ * Resolves a GS1 Digital Link (/01/{gtin}/21/{serial}?10={lot}) to the corresponding Veritag
  * brand/batch/serial verification portal path.
  */
 export async function resolveGs1DigitalLink(
   gtin: string,
   serial: string,
+  lot?: string,
 ): Promise<Gs1ResolutionResult | null> {
   const cleanGtin = gtin.trim();
   const cleanSerial = serial.trim();
+  const cleanLot = lot?.trim();
   if (!isValidGtinFormat(cleanGtin) || !cleanSerial) {
     return null;
   }
 
+  const lotQuery = cleanLot ? `?10=${encodeURIComponent(cleanLot)}` : "";
+
   try {
     const res = await fetch(
-      `${PUBLIC_CONFIG.apiUrl}/v1/gs1/01/${encodeURIComponent(cleanGtin)}/21/${encodeURIComponent(cleanSerial)}`,
+      `${PUBLIC_CONFIG.apiUrl}/v1/gs1/01/${encodeURIComponent(cleanGtin)}/21/${encodeURIComponent(cleanSerial)}${lotQuery}`,
       { cache: "no-store", signal: AbortSignal.timeout(2000) },
     );
+    if (res.status === 404) {
+      return null;
+    }
     if (res.ok) {
       const data = (await res.json()) as {
         brandAddress?: string;
@@ -396,7 +546,7 @@ export async function resolveGs1DigitalLink(
         batchId?: string;
       };
       const brandAddress = data.brandAddress ?? data.brand;
-      const batchId = data.batchId ?? DEMO_GS1_BATCH;
+      const batchId = data.batchId ?? (cleanLot || DEMO_GS1_BATCH);
       if (brandAddress) {
         return {
           gtin: cleanGtin,
@@ -413,13 +563,14 @@ export async function resolveGs1DigitalLink(
     // Fall back to deterministic demo brand mapping when backend is offline
   }
 
+  const fallbackBatch = cleanLot || DEMO_GS1_BATCH;
   return {
     gtin: cleanGtin,
     serial: cleanSerial,
     brandAddress: DEMO_GS1_BRAND,
     brandDomain: "chronos-watches.swiss",
-    batchId: DEMO_GS1_BATCH,
-    redirectPath: `/v/${encodeURIComponent(DEMO_GS1_BRAND)}/${encodeURIComponent(DEMO_GS1_BATCH)}/${encodeURIComponent(cleanSerial)}`,
+    batchId: fallbackBatch,
+    redirectPath: `/v/${encodeURIComponent(DEMO_GS1_BRAND)}/${encodeURIComponent(fallbackBatch)}/${encodeURIComponent(cleanSerial)}`,
     source: "demo-fallback",
   };
 }

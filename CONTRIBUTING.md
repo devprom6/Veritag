@@ -24,9 +24,9 @@ We welcome contributors of all experience levels, including participants in the 
 
 | Directory | Stack | Purpose |
 | :--- | :--- | :--- |
-| `contracts/veritag-registry` | Rust (`soroban-sdk` 22) | Core authenticity, Merkle batch commit, lazy activation, resale transfer, warranty claims, and recall registry contract. |
-| `contracts/passkey-account` | Rust (`soroban-sdk` 22) | Custom Soroban smart account (`__check_auth`) verifying WebAuthn `secp256r1` (P-256) passkey signatures on-chain. |
-| `contracts/account-factory` | Rust (`soroban-sdk` 22) | Deterministic smart wallet factory (`deploy_v2`) for passkey accounts. |
+| `contracts/registry` | Rust (`soroban-sdk` 27) | Core authenticity, Merkle batch commit, lazy activation, resale transfer, warranty claims, and recall registry contract. |
+| `contracts/passkey-account` | Rust (`soroban-sdk` 27) | Custom Soroban smart account (`__check_auth`) verifying WebAuthn `secp256r1` (P-256) passkey signatures on-chain. |
+| `contracts/account-factory` | Rust (`soroban-sdk` 27) | Deterministic smart wallet factory (`deploy_v2`) for passkey accounts. |
 | `packages/sdk` | TypeScript (`@stellar/stellar-sdk`) | Generated contract bindings, SHA-256 Merkle proofs, WebAuthn P-256 key/signature normalizers, and ISO/IEC 18004 QR SVG generator. |
 | `backend` | TypeScript (Hono, `pg`, Zod) | REST API, SEP-10/Passkey auth, `stellar.toml` domain verifier, fee-bump transaction sponsor relayer, and TTL archival worker. |
 | `indexer` | TypeScript | Soroban RPC `getEvents` polling & ledger-range backfill worker with cursor-based reorg recovery. |
@@ -64,10 +64,12 @@ We welcome contributors of all experience levels, including participants in the 
    ```
    By default, `.env.example` is pre-configured with our live **Stellar Testnet** contract IDs and uses zero-config local JSON/in-memory persistence so you can start developing immediately without running external services.
 
-3. **Build all packages and start the development servers:**
+3. **Build all packages and start the development servers** (there is no root `dev` script; run each package's dev server in its own terminal):
    ```bash
    pnpm build
-   pnpm dev
+   pnpm --filter @veritag/backend dev
+   pnpm --filter @veritag/indexer dev
+   pnpm --filter @veritag/web dev
    ```
    - Backend API: `http://localhost:4000`
    - Next.js Web App: `http://localhost:3000`
@@ -99,7 +101,7 @@ pnpm lint
 
 ## Working with Soroban Smart Contracts
 
-If you modify any contract signatures in `contracts/veritag-registry`, `contracts/passkey-account`, or `contracts/account-factory`:
+If you modify any contract signatures in `contracts/registry`, `contracts/passkey-account`, or `contracts/account-factory`:
 
 1. Compile the contracts to WASM and regenerate the TypeScript SDK bindings:
    ```bash
@@ -118,7 +120,7 @@ To test against a real PostgreSQL 16 database and MinIO S3 object store:
 
 ```bash
 # Start PostgreSQL and MinIO in the background
-docker compose up -d postgres minio
+docker compose up -d postgres minio minio-init
 
 # Apply SQL migrations to PostgreSQL
 pnpm db:migrate

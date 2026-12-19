@@ -169,15 +169,17 @@ Anyone can verify a product in seconds by scanning its QR code. The verification
 ```
 veritag/
 ├── contracts/
-│   └── registry/
-│       ├── Cargo.toml
-│       └── src/
-│           ├── lib.rs            # contract entrypoints
-│           ├── types.rs          # Brand, Batch, Unit, Claim, errors
-│           ├── storage.rs        # storage keys and TTL helpers
-│           ├── merkle.rs         # proof verification (sha256)
-│           ├── events.rs         # event definitions
-│           └── test.rs           # unit and integration tests
+│   ├── registry/
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   │       ├── lib.rs            # contract entrypoints
+│   │       ├── types.rs          # Brand, Batch, Unit, Claim, errors
+│   │       ├── storage.rs        # storage keys and TTL helpers
+│   │       ├── merkle.rs         # proof verification (sha256)
+│   │       ├── events.rs         # event definitions
+│   │       └── test.rs           # unit and integration tests
+│   ├── passkey-account/          # WebAuthn passkey smart account
+│   └── account-factory/          # deterministic passkey account factory
 ├── backend/
 │   ├── src/
 │   │   ├── routes/               # batches, units, claims, sponsor, files
@@ -201,6 +203,8 @@ veritag/
 │   └── package.json
 ├── packages/
 │   └── sdk/                      # shared TypeScript client generated from contract spec
+├── deploy/
+│   └── helm/veritag/             # Kubernetes Helm chart
 ├── scripts/
 │   ├── deploy-testnet.sh
 │   ├── seed-demo.ts              # demo brand, batch and units
@@ -516,11 +520,11 @@ cp .env.example .env
 ### 6. Start services
 
 ```bash
-docker compose up -d postgres
-pnpm --filter backend db:migrate
-pnpm --filter backend dev
-pnpm --filter indexer dev
-pnpm --filter web dev
+docker compose up -d postgres minio minio-init
+pnpm --filter @veritag/backend db:migrate
+pnpm --filter @veritag/backend dev
+pnpm --filter @veritag/indexer dev
+pnpm --filter @veritag/web dev
 ```
 
 Open http://localhost:3000.  
@@ -538,8 +542,8 @@ docker compose -f docker-compose.local.yml up -d
 ./scripts/init-local-stellar.sh   # funds accounts, deploys contracts, writes .env.local
 
 source .env.local
-pnpm --filter backend db:migrate
-pnpm --filter backend dev
+pnpm --filter @veritag/backend db:migrate
+pnpm --filter @veritag/backend dev
 ```
 
 The init script writes all contract IDs and keypairs to `.env.local` and prints a summary. See [`docs/contributor-guide.md`](docs/contributor-guide.md) for the full walkthrough.
@@ -606,7 +610,7 @@ NEXT_PUBLIC_SOROBAN_RPC_URL=https://soroban-testnet.stellar.org
 - [ ] TTL maintenance job deployed and alerting
 - [ ] Rate limiting and abuse detection tuned
 - [ ] Legal review (data protection, pharma regulations, consumer law) per target market
-- [ ] Incident response and recall runbook documented
+- [x] Incident response and recall runbook documented ([`docs/runbooks/incident-and-recall.md`](docs/runbooks/incident-and-recall.md))
 
 ## Testing
 
@@ -633,8 +637,8 @@ Test coverage should include:
 ### Backend and indexer
 
 ```bash
-pnpm --filter backend test
-pnpm --filter indexer test
+pnpm --filter @veritag/backend test
+pnpm --filter @veritag/indexer test
 ```
 
 Integration tests run against a local Stellar quickstart container.
@@ -642,7 +646,7 @@ Integration tests run against a local Stellar quickstart container.
 ### End to end
 
 ```bash
-pnpm --filter web test:e2e
+pnpm --filter @veritag/web test:e2e
 ```
 
 Playwright flows: verify page states, activation, transfer, claim.

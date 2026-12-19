@@ -49,6 +49,12 @@ const STATUS_BADGE_MAP: Record<
     badgeClasses: "bg-slate-100 text-slate-800 border-slate-200",
     dotClasses: "bg-slate-500",
   },
+  Archived: {
+    label: "Archived · Restore Needed",
+    containerClasses: "border-amber-300 bg-white",
+    badgeClasses: "bg-amber-50 text-amber-800 border-amber-200",
+    dotClasses: "bg-amber-500",
+  },
   Unknown: {
     label: "Unverified Serial",
     containerClasses: "border-red-300 bg-white",
@@ -99,28 +105,52 @@ interface EmbedBadgeProps {
   summary: VerificationSummary;
   brand: string;
   serial: string;
+  batch?: string;
+  theme?: "light" | "dark";
+  compact?: boolean;
+  locale?: string;
 }
 
 /**
  * Compact, responsive, tamper-proof authenticity badge widget for resale marketplace iframes.
  */
-export function EmbedBadge({ summary, brand, serial }: EmbedBadgeProps) {
+export function EmbedBadge({
+  summary,
+  brand,
+  serial,
+  batch = "default",
+  theme = "light",
+  compact = false,
+  locale,
+}: EmbedBadgeProps) {
   const meta = getEmbedBadgeMeta(summary);
   const warrantyText = formatRemainingWarranty(
     summary.unit?.warrantyExpiry,
     summary.unit?.warrantyValid,
     summary.batch?.warrantyMonths,
   );
-  const verifyHref = `/v/${encodeURIComponent(brand)}/${encodeURIComponent(serial)}`;
+  const verifyHref = `/v/${encodeURIComponent(brand)}/${encodeURIComponent(batch)}/${encodeURIComponent(serial)}`;
+  const isDark = theme === "dark";
 
   return (
     <aside
+      lang={locale}
       aria-label="Veritag On-Chain Authenticity Badge"
-      className={`w-full max-w-md rounded-2xl border p-4 shadow-sm transition-colors ${meta.containerClasses}`}
+      className={`w-full max-w-md rounded-2xl border shadow-sm transition-colors ${
+        compact ? "p-3" : "p-4"
+      } ${
+        isDark
+          ? "border-slate-700 bg-slate-900 text-slate-100"
+          : meta.containerClasses
+      }`}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white">
+          <div
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+              isDark ? "bg-blue-600 text-white" : "bg-slate-900 text-white"
+            }`}
+          >
             <svg
               className="h-5 w-5"
               viewBox="0 0 24 24"
@@ -136,10 +166,20 @@ export function EmbedBadge({ summary, brand, serial }: EmbedBadgeProps) {
             </svg>
           </div>
           <div className="min-w-0">
-            <div className="truncate text-xs font-semibold text-slate-900">
+            <div
+              className={`truncate text-xs font-semibold ${
+                isDark ? "text-slate-100" : "text-slate-900"
+              }`}
+            >
               {meta.brandVerificationLabel}
             </div>
-            <div className="truncate font-mono text-[11px] text-slate-500">{serial}</div>
+            <div
+              className={`truncate font-mono text-[11px] ${
+                isDark ? "text-slate-400" : "text-slate-500"
+              }`}
+            >
+              {serial}
+            </div>
           </div>
         </div>
 
@@ -151,25 +191,57 @@ export function EmbedBadge({ summary, brand, serial }: EmbedBadgeProps) {
         </span>
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-2.5 text-xs">
-        <div>
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Warranty
+      {!compact && (
+        <div
+          className={`mt-3 grid grid-cols-2 gap-2 rounded-xl p-2.5 text-xs ${
+            isDark ? "bg-slate-800/80" : "bg-slate-50"
+          }`}
+        >
+          <div>
+            <div
+              className={`text-[10px] font-semibold uppercase tracking-wider ${
+                isDark ? "text-slate-400" : "text-slate-500"
+              }`}
+            >
+              Warranty
+            </div>
+            <div
+              className={`mt-0.5 font-semibold ${
+                isDark ? "text-slate-100" : "text-slate-900"
+              }`}
+            >
+              {warrantyText}
+            </div>
           </div>
-          <div className="mt-0.5 font-semibold text-slate-900">{warrantyText}</div>
+          <div>
+            <div
+              className={`text-[10px] font-semibold uppercase tracking-wider ${
+                isDark ? "text-slate-400" : "text-slate-500"
+              }`}
+            >
+              Contract
+            </div>
+            <div
+              className={`mt-0.5 truncate font-mono text-[11px] font-medium ${
+                isDark ? "text-slate-300" : "text-slate-700"
+              }`}
+            >
+              {summary.contractId.slice(0, 10)}...{summary.contractId.slice(-4)}
+            </div>
+          </div>
         </div>
-        <div>
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Contract
-          </div>
-          <div className="mt-0.5 truncate font-mono text-[11px] font-medium text-slate-700">
-            {summary.contractId.slice(0, 10)}...{summary.contractId.slice(-4)}
-          </div>
-        </div>
-      </div>
+      )}
 
-      <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11px]">
-        <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+      <div
+        className={`flex items-center justify-between gap-2 border-t text-[11px] ${
+          compact ? "mt-2 pt-2" : "mt-3 pt-2.5"
+        } ${isDark ? "border-slate-800" : "border-slate-100"}`}
+      >
+        <span
+          className={`inline-flex items-center gap-1 font-medium ${
+            isDark ? "text-slate-400" : "text-slate-600"
+          }`}
+        >
           <svg
             className="h-3.5 w-3.5 text-blue-600"
             viewBox="0 0 24 24"
@@ -187,7 +259,11 @@ export function EmbedBadge({ summary, brand, serial }: EmbedBadgeProps) {
           href={verifyHref}
           target="_blank"
           rel="noopener noreferrer"
-          className="font-semibold text-blue-600 hover:text-blue-700"
+          className={`font-semibold ${
+            isDark
+              ? "text-blue-400 hover:text-blue-300"
+              : "text-blue-600 hover:text-blue-700"
+          }`}
         >
           Verify on Veritag →
         </a>

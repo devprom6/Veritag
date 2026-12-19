@@ -1,5 +1,6 @@
 import { ActivationDrawer } from "@/components/ActivationDrawer";
 import { ProvenanceTimeline } from "@/components/ProvenanceTimeline";
+import { RestoreStatePrompt } from "@/components/RestoreStatePrompt";
 import { StatusBanner } from "@/components/StatusBanner";
 import { fetchUnitTimeline, getFileDownloadUrl, verifyProduct } from "@/lib/stellar";
 
@@ -32,6 +33,16 @@ export default async function PublicVerifyPage({ params }: VerifyPageProps) {
       </div>
 
       <StatusBanner status={summary.status} />
+
+      {(summary.status === "Archived" || summary.stateArchived) && (
+        <RestoreStatePrompt
+          brand={brand}
+          batchId={batch}
+          serial={serial}
+          unitId={summary.unitId}
+          ttlLedger={summary.ttlLedger}
+        />
+      )}
 
       {summary.suspiciousScanVolume && (
         <div

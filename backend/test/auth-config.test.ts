@@ -150,7 +150,7 @@ describe("AuthService token and challenge hardening", () => {
     expect(() => auth.verifyToken(auth.signToken("GABC", -1))).toThrow("TokenExpired");
   });
 
-  it("bounds challenge storage and prunes expired entries", () => {
+  it("bounds challenge storage and prunes expired entries", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
@@ -160,25 +160,25 @@ describe("AuthService token and challenge hardening", () => {
         challengePruneIntervalMs: 1_000,
       });
 
-      const longA = auth.createChallenge(account, 300);
-      const longB = auth.createChallenge(account, 300);
-      const expiresSoon = auth.createChallenge(account, 1);
-      expect(auth.peekChallenge(longA.nonce)).toBeDefined();
-      expect(auth.peekChallenge(longB.nonce)).toBeDefined();
-      expect(auth.peekChallenge(expiresSoon.nonce)).toBeDefined();
+      const longA = await auth.createChallenge(account, 300);
+      const longB = await auth.createChallenge(account, 300);
+      const expiresSoon = await auth.createChallenge(account, 1);
+      expect(await auth.peekChallenge(longA.nonce)).toBeDefined();
+      expect(await auth.peekChallenge(longB.nonce)).toBeDefined();
+      expect(await auth.peekChallenge(expiresSoon.nonce)).toBeDefined();
 
       vi.advanceTimersByTime(2_000);
-      const fresh = auth.createChallenge(account, 300);
-      expect(auth.peekChallenge(expiresSoon.nonce)).toBeUndefined();
-      expect(auth.peekChallenge(longA.nonce)).toBeDefined();
-      expect(auth.peekChallenge(longB.nonce)).toBeDefined();
-      expect(auth.peekChallenge(fresh.nonce)).toBeDefined();
+      const fresh = await auth.createChallenge(account, 300);
+      expect(await auth.peekChallenge(expiresSoon.nonce)).toBeUndefined();
+      expect(await auth.peekChallenge(longA.nonce)).toBeDefined();
+      expect(await auth.peekChallenge(longB.nonce)).toBeDefined();
+      expect(await auth.peekChallenge(fresh.nonce)).toBeDefined();
 
-      const overflow = auth.createChallenge(account, 300);
-      expect(auth.peekChallenge(longA.nonce)).toBeUndefined();
-      expect(auth.peekChallenge(longB.nonce)).toBeDefined();
-      expect(auth.peekChallenge(fresh.nonce)).toBeDefined();
-      expect(auth.peekChallenge(overflow.nonce)).toBeDefined();
+      const overflow = await auth.createChallenge(account, 300);
+      expect(await auth.peekChallenge(longA.nonce)).toBeUndefined();
+      expect(await auth.peekChallenge(longB.nonce)).toBeDefined();
+      expect(await auth.peekChallenge(fresh.nonce)).toBeDefined();
+      expect(await auth.peekChallenge(overflow.nonce)).toBeDefined();
     } finally {
       vi.useRealTimers();
     }
@@ -239,7 +239,7 @@ describe("batch encryption key separation", () => {
     };
     expect(typeof exported.units[0]?.scratchSecret).toBe("string");
 
-    const stored = (await repo.getBatchUnits(brand.publicKey(), batch.batchId))[0];
+    const stored = (await repo.getBatchUnits(brand.publicKey(), batch.batchId)).items[0];
     expect(stored?.encryptedSecret).toBeTruthy();
     expect(decryptSecret(stored!.encryptedSecret!, STRONG_BATCH_KEY)).toBe(
       exported.units[0]?.scratchSecret,

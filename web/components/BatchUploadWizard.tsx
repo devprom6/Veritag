@@ -8,7 +8,7 @@ import {
   MerkleTree,
   parseBatchIngestion,
 } from "@veritag/sdk";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
 export type WizardStep = "upload" | "inspect" | "commit";
 
@@ -59,16 +59,23 @@ function computeLineNumbers(rawInput: string, parsedCount: number): number[] {
   );
 }
 
-export function validateBatchCsv(rawInput: string): {
+export const CHUNK_HASH_THRESHOLD = 500;
+export const SAMPLE_BATCH_CSV = [
+  "serial,secret,metadata",
+  "CH-2026-0001,SEC-A1B2C3,Chronos Diver 300M",
+  "CH-2026-0002,SEC-D4E5F6,Chronos Diver 300M",
+  "CH-2026-0003,SEC-G7H8J9,Chronos Diver 300M",
+].join("\n");
+
+export function parseAndValidateBatchRows(rawInput: string): {
   rows: ValidatedBatchRow[];
-  merkleRoot: string | null;
   errorCount: number;
 } {
   let parsed: BatchUnitInput[] = [];
   try {
     parsed = parseBatchIngestion(rawInput);
   } catch {
-    return { rows: [], merkleRoot: null, errorCount: 1 };
+    return { rows: [], errorCount: 1 };
   }
 
   const lineNumbers = computeLineNumbers(rawInput, parsed.length);
@@ -125,6 +132,16 @@ export function validateBatchCsv(rawInput: string): {
     };
   });
 
+  return { rows, errorCount };
+}
+
+export function validateBatchCsv(rawInput: string): {
+  rows: ValidatedBatchRow[];
+  merkleRoot: string | null;
+  errorCount: number;
+} {
+  const { rows, errorCount } = parseAndValidateBatchRows(rawInput);
+
   let merkleRoot: string | null = null;
   if (rows.length > 0 && errorCount === 0) {
     const leaves = rows.map((r) =>
@@ -133,6 +150,48 @@ export function validateBatchCsv(rawInput: string): {
     merkleRoot = new MerkleTree(leaves).root.toString("hex");
   }
 
+  return { rows, merkleRoot, errorCount };
+}
+
+/**
+ * Validates and hashes batch rows in chunks so large batches (>500 rows) do not block
+ * the browser main thread, reporting incremental progress via `onProgress`.
+ */
+export async function validateBatchCsvAsync(
+  rawInput: string,
+  options?: {
+    chunkSize?: number;
+    onProgress?: (hashed: number, total: number) => void;
+    signal?: AbortSignal;
+  },
+): Promise<{
+  rows: ValidatedBatchRow[];
+  merkleRoot: string | null;
+  errorCount: number;
+}> {
+  const { rows, errorCount } = parseAndValidateBatchRows(rawInput);
+  if (rows.length === 0 || errorCount > 0) {
+    return { rows, merkleRoot: null, errorCount };
+  }
+
+  const chunkSize = Math.max(1, options?.chunkSize ?? 250);
+  const leaves: Buffer[] = [];
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    if (options?.signal?.aborted) {
+      return { rows, merkleRoot: null, errorCount };
+    }
+    const end = Math.min(i + chunkSize, rows.length);
+    for (let j = i; j < end; j++) {
+      const r = rows[j]!;
+      leaves.push(computeLeaf(computeSerialHash(r.serial), computeSecretHash(r.secret)));
+    }
+    options?.onProgress?.(end, rows.length);
+    if (end < rows.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  const merkleRoot = new MerkleTree(leaves).root.toString("hex");
   return { rows, merkleRoot, errorCount };
 }
 
@@ -152,17 +211,86 @@ export function BatchUploadWizard({ onCommit }: BatchUploadWizardProps) {
   const [parseError, setParseError] = useState<string | null>(null);
   const [committing, setCommitting] = useState(false);
   const [commitStatus, setCommitStatus] = useState<string | null>(null);
+  const [asyncMerkleRoot, setAsyncMerkleRoot] = useState<string | null>(null);
+  const [hashingProgress, setHashingProgress] = useState<{
+    hashed: number;
+    total: number;
+  } | null>(null);
 
   const fileInputId = useId();
   const batchCodeId = useId();
   const warrantyId = useId();
 
-  const validation = useMemo(() => {
+  const parsedValidation = useMemo(() => {
     if (!rawText.trim()) {
-      return { rows: [] as ValidatedBatchRow[], merkleRoot: null, errorCount: 0 };
+      return { rows: [] as ValidatedBatchRow[], merkleRoot: null as string | null, errorCount: 0 };
     }
-    return validateBatchCsv(rawText);
+    const { rows, errorCount } = parseAndValidateBatchRows(rawText);
+    if (rows.length <= CHUNK_HASH_THRESHOLD && rows.length > 0 && errorCount === 0) {
+      const leaves = rows.map((r) =>
+        computeLeaf(computeSerialHash(r.serial), computeSecretHash(r.secret)),
+      );
+      return {
+        rows,
+        merkleRoot: new MerkleTree(leaves).root.toString("hex"),
+        errorCount,
+      };
+    }
+    return { rows, merkleRoot: null as string | null, errorCount };
   }, [rawText]);
+
+  useEffect(() => {
+    const { rows, errorCount } = parsedValidation;
+    if (rows.length <= CHUNK_HASH_THRESHOLD || errorCount > 0) {
+      setAsyncMerkleRoot(null);
+      setHashingProgress(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setAsyncMerkleRoot(null);
+    setHashingProgress({ hashed: 0, total: rows.length });
+
+    void validateBatchCsvAsync(rawText, {
+      chunkSize: 250,
+      signal: controller.signal,
+      onProgress: (hashed, total) => {
+        if (!controller.signal.aborted) {
+          setHashingProgress({ hashed, total });
+        }
+      },
+    }).then((res) => {
+      if (!controller.signal.aborted) {
+        setAsyncMerkleRoot(res.merkleRoot);
+        setHashingProgress(null);
+      }
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [rawText, parsedValidation]);
+
+  const validation = useMemo(
+    () => ({
+      rows: parsedValidation.rows,
+      errorCount: parsedValidation.errorCount,
+      merkleRoot: parsedValidation.merkleRoot ?? asyncMerkleRoot,
+    }),
+    [parsedValidation, asyncMerkleRoot],
+  );
+
+  function handleDownloadSampleCsv() {
+    const blob = new Blob([SAMPLE_BATCH_CSV], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "sample-batch.csv";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
 
   async function loadFile(file: File) {
     setParseError(null);
@@ -225,8 +353,8 @@ export function BatchUploadWizard({ onCommit }: BatchUploadWizardProps) {
       setCommitStatus(
         `Committed batch ${batchCode} (${validation.rows.length} units, root ${validation.merkleRoot.slice(0, 12)}...).`,
       );
-    } catch {
-      setCommitStatus("Failed to commit CSV batch.");
+    } catch (err) {
+      setCommitStatus(err instanceof Error ? err.message : "Failed to commit CSV batch.");
     } finally {
       setCommitting(false);
     }
@@ -339,12 +467,21 @@ export function BatchUploadWizard({ onCommit }: BatchUploadWizardProps) {
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
               Expected columns: <code className="font-mono">serial,secret,metadata</code>
             </p>
-            <label
-              htmlFor={fileInputId}
-              className="mt-4 cursor-pointer rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500"
-            >
-              Choose CSV File
-            </label>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <label
+                htmlFor={fileInputId}
+                className="cursor-pointer rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+              >
+                Choose CSV File
+              </label>
+              <button
+                type="button"
+                onClick={handleDownloadSampleCsv}
+                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Download Sample CSV
+              </button>
+            </div>
             <input
               id={fileInputId}
               type="file"
@@ -368,6 +505,34 @@ export function BatchUploadWizard({ onCommit }: BatchUploadWizardProps) {
 
       {step === "inspect" && (
         <div className="space-y-4">
+          {hashingProgress && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50 p-3.5 space-y-2 dark:border-blue-800 dark:bg-blue-950/40">
+              <div className="flex items-center justify-between text-xs font-semibold text-blue-900 dark:text-blue-200">
+                <span>Computing Merkle Leaves...</span>
+                <span>
+                  Hashed {hashingProgress.hashed} / {hashingProgress.total} units
+                </span>
+              </div>
+              <div
+                role="progressbar"
+                aria-label="Merkle leaf hashing progress"
+                aria-valuenow={hashingProgress.hashed}
+                aria-valuemin={0}
+                aria-valuemax={hashingProgress.total}
+                className="h-2 w-full overflow-hidden rounded-full bg-blue-200 dark:bg-blue-900"
+              >
+                <div
+                  className="h-full bg-blue-600 transition-all dark:bg-blue-400"
+                  style={{
+                    width: `${Math.round(
+                      (hashingProgress.hashed / Math.max(1, hashingProgress.total)) * 100,
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="rounded-xl bg-slate-50 p-3.5 dark:bg-slate-800/70">
               <div className="text-xs text-slate-600 dark:text-slate-400">Total Units</div>

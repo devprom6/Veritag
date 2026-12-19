@@ -62,6 +62,14 @@ const STATUS_META: Record<
     classes: "border-slate-300 bg-slate-100 text-slate-900",
     dotClasses: "bg-slate-500",
   },
+  Archived: {
+    badge: "State Archived · Restore Required",
+    title: "On-Chain Record Archived (TTL Expired)",
+    description:
+      "This unit's Soroban persistent ledger entry has expired and is temporarily archived. Restore the on-chain footprint to view and update live warranty state.",
+    classes: "border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100",
+    dotClasses: "bg-amber-500",
+  },
   Unknown: {
     badge: "Unrecognized Serial",
     title: "Not Found in Any Committed Batch",

@@ -197,7 +197,7 @@ Key variables:
 
 ```bash
 # Start PostgreSQL and MinIO (S3-compatible storage)
-docker compose up -d postgres minio
+docker compose up -d postgres minio minio-init
 
 # Apply database migrations
 pnpm --filter @veritag/backend db:migrate
@@ -233,7 +233,7 @@ pnpm --filter @veritag/backend dev
 pnpm --filter @veritag/indexer dev
 
 # Web app (http://localhost:3000)
-pnpm --filter web dev
+pnpm --filter @veritag/web dev
 ```
 
 Or start everything with the `full` Docker profile:

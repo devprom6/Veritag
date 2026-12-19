@@ -55,7 +55,12 @@ function generateReadableSecret(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 16)}-${hex.slice(16, 24)}-${hex.slice(24, 32)}`;
 }
 
-export function buildProductionBatch(params: BuildBatchParams): BuiltBatchBundle {
+function prepareSerialList(params: BuildBatchParams): {
+  serialList: string[];
+  batchIdBuf: Buffer;
+  batchIdHex: string;
+  productMetaHashHex: string;
+} {
   const serialList =
     params.serials && params.serials.length > 0
       ? params.serials
@@ -80,22 +85,36 @@ export function buildProductionBatch(params: BuildBatchParams): BuiltBatchBundle
       : JSON.stringify(params.productMeta);
   const productMetaHashHex = sha256(metaString).toString("hex");
 
-  const intermediate = serialList.map((serial) => {
-    const plainSecret = generateReadableSecret();
-    const serialHashBuf = computeSerialHash(serial);
-    const secretHashBuf = computeSecretHash(plainSecret);
-    const leafBuf = computeLeaf(serialHashBuf, secretHashBuf);
-    const unitIdBuf = computeUnitId(params.brand, batchIdBuf, serialHashBuf);
+  return { serialList, batchIdBuf, batchIdHex, productMetaHashHex };
+}
 
-    return {
-      serial,
-      plainSecret,
-      serialHashHex: serialHashBuf.toString("hex"),
-      secretHashHex: secretHashBuf.toString("hex"),
-      leafBuf,
-      unitIdHex: unitIdBuf.toString("hex"),
-    };
-  });
+function buildIntermediateItem(
+  serial: string,
+  brand: string,
+  batchIdBuf: Buffer,
+) {
+  const plainSecret = generateReadableSecret();
+  const serialHashBuf = computeSerialHash(serial);
+  const secretHashBuf = computeSecretHash(plainSecret);
+  const leafBuf = computeLeaf(serialHashBuf, secretHashBuf);
+  const unitIdBuf = computeUnitId(brand, batchIdBuf, serialHashBuf);
+
+  return {
+    serial,
+    plainSecret,
+    serialHashHex: serialHashBuf.toString("hex"),
+    secretHashHex: secretHashBuf.toString("hex"),
+    leafBuf,
+    unitIdHex: unitIdBuf.toString("hex"),
+  };
+}
+
+export function buildProductionBatch(params: BuildBatchParams): BuiltBatchBundle {
+  const { serialList, batchIdBuf, batchIdHex, productMetaHashHex } = prepareSerialList(params);
+
+  const intermediate = serialList.map((serial) =>
+    buildIntermediateItem(serial, params.brand, batchIdBuf),
+  );
 
   const tree = new MerkleTree(intermediate.map((item) => item.leafBuf));
   const merkleRootHex = tree.root.toString("hex");
@@ -111,6 +130,67 @@ export function buildProductionBatch(params: BuildBatchParams): BuiltBatchBundle
     proof: tree.getProof(idx).map((buf) => buf.toString("hex")),
     exportedAt: null,
   }));
+
+  const batch: BatchRecord = {
+    brand: params.brand,
+    batchId: batchIdHex,
+    merkleRoot: merkleRootHex,
+    warrantyMonths: params.warrantyMonths,
+    productMetaHash: productMetaHashHex,
+    unitCount: units.length,
+    recalled: false,
+    recallReasonHash: null,
+    createdAt: new Date().toISOString(),
+  };
+
+  return { batch, units };
+}
+
+export async function buildProductionBatchAsync(
+  params: BuildBatchParams,
+  onProgress?: (percent: number) => void,
+): Promise<BuiltBatchBundle> {
+  const CHUNK_SIZE = 250;
+  const { serialList, batchIdBuf, batchIdHex, productMetaHashHex } = prepareSerialList(params);
+
+  const intermediate: ReturnType<typeof buildIntermediateItem>[] = [];
+  for (let i = 0; i < serialList.length; i += CHUNK_SIZE) {
+    const end = Math.min(i + CHUNK_SIZE, serialList.length);
+    for (let j = i; j < end; j++) {
+      intermediate.push(buildIntermediateItem(serialList[j]!, params.brand, batchIdBuf));
+    }
+    onProgress?.(Math.min(45, Math.round((end / serialList.length) * 45)));
+    if (end < serialList.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  const tree = new MerkleTree(intermediate.map((item) => item.leafBuf));
+  const merkleRootHex = tree.root.toString("hex");
+  onProgress?.(55);
+
+  const units: BatchUnitProvisionRecord[] = [];
+  for (let i = 0; i < intermediate.length; i += CHUNK_SIZE) {
+    const end = Math.min(i + CHUNK_SIZE, intermediate.length);
+    for (let j = i; j < end; j++) {
+      const item = intermediate[j]!;
+      units.push({
+        unitId: item.unitIdHex,
+        brand: params.brand,
+        batchId: batchIdHex,
+        serial: item.serial,
+        serialHash: item.serialHashHex,
+        secretHash: item.secretHashHex,
+        encryptedSecret: encryptSecret(item.plainSecret, params.encryptionKeySecret),
+        proof: tree.getProof(j).map((buf) => buf.toString("hex")),
+        exportedAt: null,
+      });
+    }
+    onProgress?.(55 + Math.round((end / intermediate.length) * 35));
+    if (end < intermediate.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
 
   const batch: BatchRecord = {
     brand: params.brand,

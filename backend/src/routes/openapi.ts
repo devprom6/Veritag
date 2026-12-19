@@ -541,23 +541,90 @@ const openapiSpec = {
     // ------------------------------------------------------------------
     // Batches
     // ------------------------------------------------------------------
-    "/v1/brands/batches": {
+    "/v1/brands/analytics": {
       get: {
-        tags: ["Batches"],
-        summary: "List all batches for the authenticated brand",
+        tags: ["Brands"],
+        summary: "Get per-batch scan, activation, recall, and claim analytics for the authenticated brand",
         security: [{ BearerAuth: [] }],
         responses: {
           "200": {
-            description: "List of batches",
+            description: "Aggregated brand analytics",
             content: {
               "application/json": {
                 schema: {
                   type: "object",
-                  properties: { batches: { type: "array", items: { $ref: "#/components/schemas/Batch" } } },
+                  properties: {
+                    brand: { type: "string" },
+                    batches: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          batchId: { type: "string" },
+                          totalUnits: { type: "integer" },
+                          activatedUnits: { type: "integer" },
+                          recalledUnits: { type: "integer" },
+                          flaggedUnits: { type: "integer" },
+                          duplicateAttempts: { type: "integer" },
+                          suspiciousScanUnits: { type: "integer" },
+                          claimsFiled: { type: "integer" },
+                        },
+                      },
+                    },
+                    totals: {
+                      type: "object",
+                      properties: {
+                        totalUnits: { type: "integer" },
+                        activatedUnits: { type: "integer" },
+                        recalledUnits: { type: "integer" },
+                        flaggedUnits: { type: "integer" },
+                        duplicateAttempts: { type: "integer" },
+                        suspiciousScanUnits: { type: "integer" },
+                        claimsFiled: { type: "integer" },
+                      },
+                    },
+                  },
                 },
               },
             },
           },
+          "401": { description: "Unauthorized" },
+        },
+      },
+    },
+
+    "/v1/brands/batches": {
+      get: {
+        tags: ["Batches"],
+        summary: "List batches for the authenticated brand (paginated)",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+          { name: "offset", in: "query", required: false, schema: { type: "integer", minimum: 0, default: 0 } },
+          { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+          { name: "recalled", in: "query", required: false, schema: { type: "boolean" } },
+        ],
+        responses: {
+          "200": {
+            description: "Paginated list of batches",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    batches: { type: "array", items: { $ref: "#/components/schemas/Batch" } },
+                    items: { type: "array", items: { $ref: "#/components/schemas/Batch" } },
+                    total: { type: "integer" },
+                    limit: { type: "integer" },
+                    offset: { type: "integer" },
+                    hasMore: { type: "boolean" },
+                    nextCursor: { type: "string", nullable: true },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "Invalid query parameter" },
           "401": { description: "Unauthorized" },
         },
       },
@@ -569,6 +636,15 @@ const openapiSpec = {
           "stores AES-256-GCM encrypted secrets for printing, and returns the ready-to-sign " +
           "`commit_batch` contract call parameters.",
         security: [{ BearerAuth: [] }],
+        parameters: [
+          {
+            name: "async",
+            in: "query",
+            required: false,
+            schema: { type: "boolean" },
+            description: "Queue batch creation asynchronously (auto-enabled when unit count > 1000)",
+          },
+        ],
         requestBody: {
           required: true,
           content: {
@@ -608,10 +684,60 @@ const openapiSpec = {
               },
             },
           },
+          "202": {
+            description: "Batch job queued for asynchronous processing",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId:     { type: "string" },
+                    status:    { type: "string", enum: ["queued"] },
+                    statusUrl: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
           "400": { description: "Invalid parameters" },
           "401": { description: "Unauthorized" },
           "403": { description: "BrandNotVerified" },
           "409": { description: "BatchExists" },
+        },
+      },
+    },
+
+    "/v1/brands/batches/jobs/{jobId}": {
+      get: {
+        tags: ["Batches"],
+        summary: "Get async batch creation job status",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "jobId", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: {
+          "200": {
+            description: "Job status and result when completed",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId:     { type: "string" },
+                    status:    { type: "string", enum: ["queued", "processing", "completed", "failed"] },
+                    progress:  { type: "integer", minimum: 0, maximum: 100 },
+                    result:    { type: "object" },
+                    error:     { type: "string" },
+                    createdAt: { type: "string", format: "date-time" },
+                    updatedAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+          "404": { description: "BatchJobNotFound" },
         },
       },
     },
@@ -622,7 +748,8 @@ const openapiSpec = {
         summary: "Export batch unit data for factory printing",
         description:
           "Returns `(unit_id, serial, scratch_secret, qr_url, qr_svg)` for every unit.  " +
-          "Use `purge=true` to permanently delete secrets after export (HTTP 410 on subsequent calls).",
+          "When `format=csv`, streams CSV chunks in pages of 500 units without generating SVGs and neutralizes formula injection.  " +
+          "Use `purge=true` to permanently delete secrets after export completes (HTTP 410 on subsequent calls), or call `POST /v1/brands/batches/{id}/purge-secrets` explicitly.",
         security: [{ BearerAuth: [] }],
         parameters: [
           { name: "id",     in: "path",  required: true,  schema: { type: "string" } },
@@ -631,10 +758,39 @@ const openapiSpec = {
           { name: "qrSvg",  in: "query", required: false, schema: { type: "boolean", default: true } },
         ],
         responses: {
-          "200": { description: "Export data (JSON or CSV)" },
+          "200": { description: "Export data (JSON or streamed CSV)" },
           "401": { description: "Unauthorized" },
           "404": { description: "BatchNotFound" },
           "410": { description: "SecretsAlreadyPurged" },
+        },
+      },
+    },
+
+    "/v1/brands/batches/{id}/purge-secrets": {
+      post: {
+        tags: ["Batches"],
+        summary: "Explicitly purge encrypted scratch-off secrets for a batch after download verification",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "id", in: "path", required: true, schema: { type: "string" } },
+        ],
+        responses: {
+          "200": {
+            description: "Secrets purged",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    batchId: { type: "string" },
+                    secretsPurged: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          "401": { description: "Unauthorized" },
+          "404": { description: "BatchNotFound" },
         },
       },
     },
@@ -734,6 +890,126 @@ const openapiSpec = {
       },
     },
 
+    "/v1/units/{unitId}/provenance": {
+      get: {
+        tags: ["Units"],
+        summary: "Get unit provenance graph (nodes and edges)",
+        description:
+          "Returns `{ unitId, nodes, edges }` representing activation, transfers, and retirement. Owner addresses are anonymized for unauthenticated public callers.",
+        parameters: [
+          { name: "unitId", in: "path", required: true, schema: { type: "string", minLength: 64, maxLength: 64 } },
+        ],
+        responses: {
+          "200": {
+            description: "Provenance graph",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    unitId: { type: "string" },
+                    nodes: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          id: { type: "string" },
+                          label: { type: "string" },
+                        },
+                      },
+                    },
+                    edges: {
+                      type: "array",
+                      items: { type: "object" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          "404": { description: "UnitNotFound" },
+        },
+      },
+    },
+
+    "/v1/owners/{owner}/units": {
+      get: {
+        tags: ["Units"],
+        summary: "List units owned by an account (paginated)",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "owner", in: "path", required: true, schema: { type: "string" } },
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+          { name: "offset", in: "query", required: false, schema: { type: "integer", minimum: 0, default: 0 } },
+          { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+          { name: "status", in: "query", required: false, schema: { type: "string", enum: ["Active", "Flagged", "Recalled", "Retired"] } },
+        ],
+        responses: {
+          "200": {
+            description: "Paginated list of owner units",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    units: { type: "array", items: { $ref: "#/components/schemas/Unit" } },
+                    items: { type: "array", items: { $ref: "#/components/schemas/Unit" } },
+                    total: { type: "integer" },
+                    limit: { type: "integer" },
+                    offset: { type: "integer" },
+                    hasMore: { type: "boolean" },
+                    nextCursor: { type: "string", nullable: true },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "InvalidStatusFilter" },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+        },
+      },
+    },
+
+    "/v1/service-centers/{address}/claims": {
+      get: {
+        tags: ["Claims"],
+        summary: "List warranty claims assigned to a service center (paginated)",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "address", in: "path", required: true, schema: { type: "string" } },
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+          { name: "offset", in: "query", required: false, schema: { type: "integer", minimum: 0, default: 0 } },
+          { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+          { name: "outcome", in: "query", required: false, schema: { type: "string", enum: ["Pending", "Approved", "Rejected", "Repaired", "Replaced"] } },
+        ],
+        responses: {
+          "200": {
+            description: "Paginated list of service center claims",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    claims: { type: "array", items: { $ref: "#/components/schemas/Claim" } },
+                    items: { type: "array", items: { $ref: "#/components/schemas/Claim" } },
+                    total: { type: "integer" },
+                    limit: { type: "integer" },
+                    offset: { type: "integer" },
+                    hasMore: { type: "boolean" },
+                    nextCursor: { type: "string", nullable: true },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "InvalidOutcomeFilter" },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+        },
+      },
+    },
+
     "/v1/activate": {
       post: {
         tags: ["Units"],
@@ -811,10 +1087,130 @@ const openapiSpec = {
           },
         },
         responses: {
-          "201": { description: "Transfer offer created" },
+          "200": { description: "Transfer offer created" },
           "401": { description: "Unauthorized" },
           "403": { description: "NotUnitOwner" },
           "404": { description: "UnitNotFound" },
+        },
+      },
+    },
+
+    "/v1/units/{unitId}/provenance": {
+      get: {
+        tags: ["Units"],
+        summary: "Get unit provenance graph (nodes and edges)",
+        description:
+          "Returns `{ unitId, nodes, edges }` representing activation, transfers, and retirement. Owner addresses are anonymized for unauthenticated public callers.",
+        parameters: [
+          { name: "unitId", in: "path", required: true, schema: { type: "string", minLength: 64, maxLength: 64 } },
+        ],
+        responses: {
+          "200": {
+            description: "Provenance graph",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    unitId: { type: "string" },
+                    nodes: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          id: { type: "string" },
+                          label: { type: "string" },
+                        },
+                      },
+                    },
+                    edges: {
+                      type: "array",
+                      items: { type: "object" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          "404": { description: "UnitNotFound" },
+        },
+      },
+    },
+
+    "/v1/owners/{owner}/units": {
+      get: {
+        tags: ["Units"],
+        summary: "List units owned by an account (paginated)",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "owner", in: "path", required: true, schema: { type: "string" } },
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+          { name: "offset", in: "query", required: false, schema: { type: "integer", minimum: 0, default: 0 } },
+          { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+          { name: "status", in: "query", required: false, schema: { type: "string", enum: ["Active", "Flagged", "Recalled", "Retired"] } },
+        ],
+        responses: {
+          "200": {
+            description: "Paginated list of owner units",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    units: { type: "array", items: { $ref: "#/components/schemas/Unit" } },
+                    items: { type: "array", items: { $ref: "#/components/schemas/Unit" } },
+                    total: { type: "integer" },
+                    limit: { type: "integer" },
+                    offset: { type: "integer" },
+                    hasMore: { type: "boolean" },
+                    nextCursor: { type: "string", nullable: true },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "InvalidStatusFilter" },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+        },
+      },
+    },
+
+    "/v1/service-centers/{address}/claims": {
+      get: {
+        tags: ["Claims"],
+        summary: "List warranty claims assigned to a service center (paginated)",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "address", in: "path", required: true, schema: { type: "string" } },
+          { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 100, default: 50 } },
+          { name: "offset", in: "query", required: false, schema: { type: "integer", minimum: 0, default: 0 } },
+          { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+          { name: "outcome", in: "query", required: false, schema: { type: "string", enum: ["Pending", "Approved", "Rejected", "Repaired", "Replaced"] } },
+        ],
+        responses: {
+          "200": {
+            description: "Paginated list of service center claims",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    claims: { type: "array", items: { $ref: "#/components/schemas/Claim" } },
+                    items: { type: "array", items: { $ref: "#/components/schemas/Claim" } },
+                    total: { type: "integer" },
+                    limit: { type: "integer" },
+                    offset: { type: "integer" },
+                    hasMore: { type: "boolean" },
+                    nextCursor: { type: "string", nullable: true },
+                  },
+                },
+              },
+            },
+          },
+          "400": { description: "InvalidOutcomeFilter" },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
         },
       },
     },
@@ -852,6 +1248,34 @@ const openapiSpec = {
     // ------------------------------------------------------------------
     // Claims
     // ------------------------------------------------------------------
+    "/v1/service-centers/{address}/claims": {
+      get: {
+        tags: ["Claims"],
+        summary: "List claims assigned to a service center",
+        security: [{ BearerAuth: [] }],
+        parameters: [
+          { name: "address", in: "path", required: true, schema: { type: "string", minLength: 56 } },
+        ],
+        responses: {
+          "200": {
+            description: "Claims for the service center",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    claims: { type: "array", items: { $ref: "#/components/schemas/Claim" } },
+                  },
+                },
+              },
+            },
+          },
+          "401": { description: "Unauthorized" },
+          "403": { description: "Forbidden" },
+        },
+      },
+    },
+
     "/v1/claims": {
       post: {
         tags: ["Claims"],
@@ -898,7 +1322,7 @@ const openapiSpec = {
             "application/json": {
               schema: {
                 type: "object",
-                required: ["unitId", "outcome"],
+                required: ["unitId", "outcome", "reportHash"],
                 properties: {
                   unitId:      { type: "string", minLength: 64, maxLength: 64 },
                   outcome: {
@@ -932,7 +1356,18 @@ const openapiSpec = {
         security: [{ BearerAuth: [] }],
         requestBody: {
           required: true,
-          content: { "multipart/form-data": { schema: { type: "object", properties: { file: { type: "string", format: "binary" } } } } },
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["contentBase64", "mime"],
+                properties: {
+                  contentBase64: { type: "string", minLength: 1 },
+                  mime:          { type: "string", minLength: 3, maxLength: 128 },
+                },
+              },
+            },
+          },
         },
         responses: {
           "201": {
@@ -1020,9 +1455,11 @@ const openapiSpec = {
                 schema: {
                   type: "object",
                   properties: {
-                    extended: { type: "integer" },
-                    skipped:  { type: "integer" },
-                    errors:   { type: "integer" },
+                    batchesChecked: { type: "integer" },
+                    unitsChecked:   { type: "integer" },
+                    batchesBumped:  { type: "integer" },
+                    unitsBumped:    { type: "integer" },
+                    lastSweepAt:    { type: "string", format: "date-time" },
                   },
                 },
               },
@@ -1216,7 +1653,7 @@ function swaggerUiHtml(openapiJsonUrl: string): string {
   <script>
     window.onload = function () {
       SwaggerUIBundle({
-        url: "${openapiJsonUrl}",
+        url: ${JSON.stringify(openapiJsonUrl)},
         dom_id: "#swagger-ui",
         presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
         layout: "StandaloneLayout",

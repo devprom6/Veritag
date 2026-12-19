@@ -16,17 +16,23 @@ vi.mock("canvas-confetti", () => ({
   },
 }));
 import {
+  buildRestoreFootprintTxXdr,
   buildUnsignedRegistryTxXdr,
   detectInstalledWallets,
   getFileDownloadUrl,
   isValidGtinFormat,
   PUBLIC_CONFIG,
   resolveGs1DigitalLink,
+  restoreOnChainRecord,
   signRegistryTxWithSecret,
   type UnitTimelineEvent,
   verifyProduct,
 } from "../lib/stellar.js";
-import { BatchUploadWizard, validateBatchCsv } from "../components/BatchUploadWizard.js";
+import {
+  BatchUploadWizard,
+  validateBatchCsv,
+  validateBatchCsvAsync,
+} from "../components/BatchUploadWizard.js";
 import { MerkleTreeVisualizer } from "../components/MerkleTreeVisualizer.js";
 import { sortTimelineEvents } from "../components/ProvenanceTimeline.js";
 import {
@@ -138,7 +144,8 @@ describe("@veritag/web verification & passkey wallet logic", () => {
 
   it("resolves GS1 Digital Link GTIN/serial paths and rejects invalid GTINs", async () => {
     expect(isValidGtinFormat("01234567890128")).toBe(true);
-    expect(isValidGtinFormat("12345678")).toBe(true);
+    expect(isValidGtinFormat("96385074")).toBe(true);
+    expect(isValidGtinFormat("12345678")).toBe(false);
     expect(isValidGtinFormat("INVALID-GTIN")).toBe(false);
 
     const invalid = await resolveGs1DigitalLink("ABC", "CH-2026-000101");
@@ -630,5 +637,140 @@ describe("Responsive layout: Stellar address formatting", () => {
 
   it("leaves short serials unchanged", () => {
     expect(truncateAddress("CH-2026")).toBe("CH-2026");
+  });
+});
+
+// ─── #294 Soroban state archival detection & restore ────────────────────────
+
+describe("#294 Soroban state archival detection & restore", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("detects archived state in demo mode and from API 410/stateArchived responses", async () => {
+    const brand = "GB7TAYRUZGE6TVT7NHP5SMIZRNQA6PLM423EYISAOAP3MKYIQMVYP2JO";
+    const batch = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Offline")));
+    const demoArchived = await verifyProduct(brand, batch, "CH-2026-ARCHIVED-01");
+    expect(demoArchived.status).toBe("Archived");
+    expect(demoArchived.stateArchived).toBe(true);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("getLatestLedger") || url.includes("soroban")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ result: { sequence: 500000 } }),
+          });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 410,
+          statusText: "Gone",
+          json: async () => ({ stateArchived: true, ttlLedger: 490000 }),
+        });
+      }),
+    );
+
+    const apiArchived = await verifyProduct(brand, batch, "CH-2026-000101");
+    expect(apiArchived.status).toBe("Archived");
+    expect(apiArchived.stateArchived).toBe(true);
+    expect(apiArchived.ttlLedger).toBe(490000);
+  });
+
+  it("builds a RestoreFootprintOp XDR and posts to /v1/restore", async () => {
+    const kp = Keypair.random();
+    const xdrStr = buildRestoreFootprintTxXdr(kp.publicKey());
+    expect(xdrStr.length).toBeGreaterThan(20);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ txHash: "restore-tx-123" }),
+      }),
+    );
+
+    const res = await restoreOnChainRecord({
+      brand: kp.publicKey(),
+      batchId: "batch-1",
+      serial: "SER-1",
+      signedTxXdr: xdrStr,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.txHash).toBe("restore-tx-123");
+  });
+});
+
+// ─── #295 GS1 Mod-10 check-digit & lot AI (?10=) ────────────────────────────
+
+describe("#295 GS1 Mod-10 check-digit validation & lot AI", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("validates Mod-10 check digits across GTIN-8, GTIN-12, GTIN-13, and GTIN-14", () => {
+    expect(isValidGtinFormat("96385074")).toBe(true);
+    expect(isValidGtinFormat("96385075")).toBe(false);
+
+    expect(isValidGtinFormat("036000291452")).toBe(true);
+    expect(isValidGtinFormat("036000291453")).toBe(false);
+
+    expect(isValidGtinFormat("4006381333931")).toBe(true);
+    expect(isValidGtinFormat("4006381333932")).toBe(false);
+
+    expect(isValidGtinFormat("10012345678902")).toBe(true);
+    expect(isValidGtinFormat("10012345678909")).toBe(false);
+  });
+
+  it("passes ?10=<lot> query param and returns null on 404 instead of demo fallback", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: "Not found" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const notFound = await resolveGs1DigitalLink("4006381333931", "SER-99", "LOT-2026A");
+    expect(notFound).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("?10=LOT-2026A"),
+      expect.any(Object),
+    );
+  });
+});
+
+// ─── #298 Chunked async CSV hashing & sample CSV button ─────────────────────
+
+describe("#298 BatchUploadWizard chunked hashing & sample CSV", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("hashes >500 rows in chunks with progress callbacks matching sync Merkle root", async () => {
+    const lines = ["serial,secret,metadata"];
+    for (let i = 1; i <= 550; i++) {
+      lines.push(`SN-${i},SEC-${i},ModelX`);
+    }
+    const csv = lines.join("\n");
+
+    const syncRes = validateBatchCsv(csv);
+    const progressCalls: Array<[number, number]> = [];
+    const asyncRes = await validateBatchCsvAsync(csv, {
+      chunkSize: 200,
+      onProgress: (hashed, total) => progressCalls.push([hashed, total]),
+    });
+
+    expect(asyncRes.errorCount).toBe(0);
+    expect(asyncRes.merkleRoot).toBe(syncRes.merkleRoot);
+    expect(progressCalls.length).toBeGreaterThanOrEqual(3);
+    expect(progressCalls[progressCalls.length - 1]).toEqual([550, 550]);
+  });
+
+  it("renders a Download Sample CSV button in the upload step", () => {
+    render(React.createElement(BatchUploadWizard, { onCommit: vi.fn() }));
+    expect(screen.getByRole("button", { name: /Download Sample CSV/i })).toBeTruthy();
   });
 });

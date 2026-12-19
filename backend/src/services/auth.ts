@@ -8,6 +8,7 @@ import {
   TransactionBuilder,
 } from "@stellar/stellar-sdk";
 import { base64UrlEncode, sha256 } from "@veritag/sdk";
+import type pg from "pg";
 
 export interface AuthTokenPayload {
   sub: string;
@@ -52,10 +53,144 @@ export interface Sep10VerificationResult {
   transactionHash: string;
 }
 
+export interface ChallengeStore {
+  set(record: ChallengeRecord): Promise<void>;
+  get(nonce: string): Promise<ChallengeRecord | undefined>;
+  consume(nonce: string): Promise<ChallengeRecord | undefined>;
+  pruneExpired(nowSec?: number): Promise<number>;
+}
+
+export class InMemoryChallengeStore implements ChallengeStore {
+  private readonly challenges = new Map<string, ChallengeRecord>();
+  private readonly maxChallenges: number;
+  private readonly challengePruneIntervalMs: number;
+  private lastChallengePruneMs = 0;
+
+  constructor(options: { maxChallenges?: number; challengePruneIntervalMs?: number } = {}) {
+    this.maxChallenges = options.maxChallenges ?? 10_000;
+    this.challengePruneIntervalMs = options.challengePruneIntervalMs ?? 60_000;
+  }
+
+  async set(record: ChallengeRecord): Promise<void> {
+    this.pruneIfNeeded();
+    this.challenges.set(record.nonce, record);
+  }
+
+  async get(nonce: string): Promise<ChallengeRecord | undefined> {
+    return this.challenges.get(nonce);
+  }
+
+  async consume(nonce: string): Promise<ChallengeRecord | undefined> {
+    const existing = this.challenges.get(nonce);
+    if (existing) {
+      this.challenges.delete(nonce);
+    }
+    return existing;
+  }
+
+  async pruneExpired(nowSec = Math.floor(Date.now() / 1000)): Promise<number> {
+    let removed = 0;
+    for (const [nonce, challenge] of this.challenges) {
+      if (challenge.expiresAt < nowSec) {
+        this.challenges.delete(nonce);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  private pruneIfNeeded(nowMs = Date.now()): void {
+    if (
+      this.challenges.size < this.maxChallenges &&
+      nowMs - this.lastChallengePruneMs < this.challengePruneIntervalMs
+    ) {
+      return;
+    }
+    this.lastChallengePruneMs = nowMs;
+    const nowSec = Math.floor(nowMs / 1000);
+    for (const [nonce, challenge] of this.challenges) {
+      if (challenge.expiresAt < nowSec) {
+        this.challenges.delete(nonce);
+      }
+    }
+    while (this.challenges.size >= this.maxChallenges) {
+      const oldest = this.challenges.keys().next();
+      if (oldest.done) {
+        break;
+      }
+      this.challenges.delete(oldest.value);
+    }
+  }
+}
+
+export class PostgresChallengeStore implements ChallengeStore {
+  private readonly pool: pg.Pool;
+
+  constructor(pool: pg.Pool) {
+    this.pool = pool;
+  }
+
+  async set(record: ChallengeRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO auth_challenges (nonce, account, message, expires_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (nonce) DO UPDATE
+       SET account = EXCLUDED.account, message = EXCLUDED.message, expires_at = EXCLUDED.expires_at`,
+      [record.nonce, record.account, record.message, record.expiresAt],
+    );
+  }
+
+  async get(nonce: string): Promise<ChallengeRecord | undefined> {
+    const res = await this.pool.query(
+      `SELECT nonce, account, message, expires_at FROM auth_challenges WHERE nonce = $1`,
+      [nonce],
+    );
+    const row = res.rows[0];
+    if (!row) return undefined;
+    const message = String(row.message);
+    return {
+      nonce: String(row.nonce),
+      account: String(row.account),
+      challengeHashHex: sha256(message).toString("hex"),
+      message,
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  async consume(nonce: string): Promise<ChallengeRecord | undefined> {
+    const res = await this.pool.query(
+      `DELETE FROM auth_challenges WHERE nonce = $1
+       RETURNING nonce, account, message, expires_at`,
+      [nonce],
+    );
+    const row = res.rows[0];
+    if (!row) return undefined;
+    const message = String(row.message);
+    return {
+      nonce: String(row.nonce),
+      account: String(row.account),
+      challengeHashHex: sha256(message).toString("hex"),
+      message,
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  async pruneExpired(nowSec = Math.floor(Date.now() / 1000)): Promise<number> {
+    const res = await this.pool.query(
+      `DELETE FROM auth_challenges WHERE expires_at < $1`,
+      [nowSec],
+    );
+    return res.rowCount ?? 0;
+  }
+}
+
 export interface AuthServiceOptions {
   appBaseUrl?: string;
   rpId?: string;
   allowRawP256Fallback?: boolean;
+  challengeStore?: ChallengeStore;
+  maxChallenges?: number;
+  challengePruneIntervalMs?: number;
 }
 
 export interface PasskeyAssertionInput {
@@ -87,13 +222,19 @@ function decodeBase64(input: string, errorCode: string): Buffer {
 }
 
 export class AuthService {
-  private readonly challenges = new Map<string, ChallengeRecord>();
+  private readonly challengeStore: ChallengeStore;
   private readonly secret: string;
   private readonly options: AuthServiceOptions;
 
   constructor(jwtSecret: string, options: AuthServiceOptions = {}) {
     this.secret = jwtSecret;
     this.options = options;
+    this.challengeStore =
+      options.challengeStore ??
+      new InMemoryChallengeStore({
+        maxChallenges: options.maxChallenges,
+        challengePruneIntervalMs: options.challengePruneIntervalMs,
+      });
   }
 
   private resolveSep10ServerKeypair(serverSecret?: string): Keypair {
@@ -375,7 +516,7 @@ export class AuthService {
    * Issues a SEP-10 style challenge message bound to `account` (either a Stellar G... Ed25519
    * public key or a Soroban C... passkey smart contract address) and a short-lived nonce.
    */
-  createChallenge(account: string, ttlSeconds = 300): ChallengeRecord {
+  async createChallenge(account: string, ttlSeconds = 300): Promise<ChallengeRecord> {
     if (!StrKey.isValidEd25519PublicKey(account) && !StrKey.isValidContract(account)) {
       throw new Error("Invalid Stellar account or Soroban contract address");
     }
@@ -391,53 +532,28 @@ export class AuthService {
       message,
       expiresAt,
     };
-    this.pruneChallenges();
-    this.challenges.set(nonce, record);
+    await this.challengeStore.set(record);
     return record;
   }
 
-  private pruneChallenges(nowMs = Date.now()): void {
-    if (
-      this.challenges.size < this.maxChallenges &&
-      nowMs - this.lastChallengePruneMs < this.challengePruneIntervalMs
-    ) {
-      return;
-    }
-    this.lastChallengePruneMs = nowMs;
-    const nowSec = Math.floor(nowMs / 1000);
-    for (const [nonce, challenge] of this.challenges) {
-      if (challenge.expiresAt < nowSec) {
-        this.challenges.delete(nonce);
-      }
-    }
-    while (this.challenges.size >= this.maxChallenges) {
-      const oldest = this.challenges.keys().next();
-      if (oldest.done) {
-        break;
-      }
-      this.challenges.delete(oldest.value);
-    }
-  }
-
-  peekChallenge(nonce: string): ChallengeRecord | undefined {
-    return this.challenges.get(nonce);
+  async peekChallenge(nonce: string): Promise<ChallengeRecord | undefined> {
+    return this.challengeStore.get(nonce);
   }
 
   /**
    * Verifies an Ed25519 signature (for G... accounts) or a P-256 / WebAuthn signature
    * (for C... passkey smart contract accounts), burns the challenge nonce, and returns a JWT.
    */
-  verifyChallenge(
+  async verifyChallenge(
     nonce: string,
     signatureInput: string,
     tokenTtlSeconds = 3600,
     passkeyAssertion?: PasskeyAssertionInput,
-  ): string {
-    const challenge = this.challenges.get(nonce);
+  ): Promise<string> {
+    const challenge = await this.challengeStore.consume(nonce);
     if (!challenge) {
       throw new Error("ChallengeNotFound");
     }
-    this.challenges.delete(nonce);
 
     const now = Math.floor(Date.now() / 1000);
     if (now > challenge.expiresAt) {
@@ -588,28 +704,35 @@ export interface RateLimitDecision {
   resetAtSec: number;
 }
 
-export class SlidingWindowRateLimiter {
+export interface RateLimitStore {
+  checkAndRecord(
+    key: string,
+    maxHits: number,
+    windowMs: number,
+    nowMs?: number,
+  ): Promise<RateLimitDecision>;
+  pruneExpired(cutoffMs: number): Promise<number>;
+}
+
+export class InMemoryRateLimitStore implements RateLimitStore {
   private readonly hits = new Map<string, number[]>();
-  private readonly maxHits: number;
-  private readonly windowMs: number;
 
-  constructor(maxHitsPerWindow: number, windowMs = 60_000) {
-    this.maxHits = maxHitsPerWindow;
-    this.windowMs = windowMs;
-  }
-
-  check(key: string, nowMs = Date.now(), maxHitsOverride?: number): RateLimitDecision {
-    const limit = maxHitsOverride ?? this.maxHits;
-    const cutoff = nowMs - this.windowMs;
+  async checkAndRecord(
+    key: string,
+    maxHits: number,
+    windowMs: number,
+    nowMs = Date.now(),
+  ): Promise<RateLimitDecision> {
+    const cutoff = nowMs - windowMs;
     const existing = (this.hits.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (existing.length >= limit) {
+    if (existing.length >= maxHits) {
       this.hits.set(key, existing);
       const oldest = existing[0] ?? nowMs;
       return {
         allowed: false,
-        limit,
+        limit: maxHits,
         remaining: 0,
-        resetAtSec: Math.ceil((oldest + this.windowMs) / 1000),
+        resetAtSec: Math.ceil((oldest + windowMs) / 1000),
       };
     }
     existing.push(nowMs);
@@ -617,13 +740,105 @@ export class SlidingWindowRateLimiter {
     const oldest = existing[0] ?? nowMs;
     return {
       allowed: true,
-      limit,
-      remaining: Math.max(0, limit - existing.length),
-      resetAtSec: Math.ceil((oldest + this.windowMs) / 1000),
+      limit: maxHits,
+      remaining: Math.max(0, maxHits - existing.length),
+      resetAtSec: Math.ceil((oldest + windowMs) / 1000),
     };
   }
 
-  allow(key: string, nowMs = Date.now()): boolean {
-    return this.check(key, nowMs).allowed;
+  async pruneExpired(cutoffMs: number): Promise<number> {
+    let removed = 0;
+    for (const [key, timestamps] of this.hits) {
+      const kept = timestamps.filter((ts) => ts > cutoffMs);
+      removed += timestamps.length - kept.length;
+      if (kept.length === 0) {
+        this.hits.delete(key);
+      } else {
+        this.hits.set(key, kept);
+      }
+    }
+    return removed;
+  }
+}
+
+export class PostgresRateLimitStore implements RateLimitStore {
+  private readonly pool: pg.Pool;
+
+  constructor(pool: pg.Pool) {
+    this.pool = pool;
+  }
+
+  async checkAndRecord(
+    key: string,
+    maxHits: number,
+    windowMs: number,
+    nowMs = Date.now(),
+  ): Promise<RateLimitDecision> {
+    const cutoff = nowMs - windowMs;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const res = await client.query(
+        `SELECT hit_at FROM rate_limit_hits
+         WHERE bucket_key = $1 AND hit_at > $2
+         ORDER BY hit_at ASC`,
+        [key, cutoff],
+      );
+      if (res.rows.length >= maxHits) {
+        await client.query("COMMIT");
+        const oldest = Number(res.rows[0]?.hit_at ?? nowMs);
+        return {
+          allowed: false,
+          limit: maxHits,
+          remaining: 0,
+          resetAtSec: Math.ceil((oldest + windowMs) / 1000),
+        };
+      }
+      await client.query(
+        `INSERT INTO rate_limit_hits (bucket_key, hit_at) VALUES ($1, $2)`,
+        [key, nowMs],
+      );
+      await client.query("COMMIT");
+      const oldest = res.rows.length > 0 ? Number(res.rows[0]?.hit_at) : nowMs;
+      return {
+        allowed: true,
+        limit: maxHits,
+        remaining: Math.max(0, maxHits - (res.rows.length + 1)),
+        resetAtSec: Math.ceil((oldest + windowMs) / 1000),
+      };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async pruneExpired(cutoffMs: number): Promise<number> {
+    const res = await this.pool.query(
+      `DELETE FROM rate_limit_hits WHERE hit_at <= $1`,
+      [cutoffMs],
+    );
+    return res.rowCount ?? 0;
+  }
+}
+
+export class SlidingWindowRateLimiter {
+  private readonly store: RateLimitStore;
+  private readonly maxHits: number;
+  private readonly windowMs: number;
+
+  constructor(maxHitsPerWindow: number, windowMs = 60_000, store?: RateLimitStore) {
+    this.maxHits = maxHitsPerWindow;
+    this.windowMs = windowMs;
+    this.store = store ?? new InMemoryRateLimitStore();
+  }
+
+  async check(key: string, nowMs = Date.now()): Promise<RateLimitDecision> {
+    return this.store.checkAndRecord(key, this.maxHits, this.windowMs, nowMs);
+  }
+
+  async allow(key: string, nowMs = Date.now()): Promise<boolean> {
+    return (await this.check(key, nowMs)).allowed;
   }
 }

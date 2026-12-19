@@ -364,3 +364,7 @@ The web service does not have a dedicated health endpoint; probes hit `/`. If yo
 **Backend `CrashLoopBackOff`:** The most common cause is a missing or misconfigured `DATABASE_URL`. Check logs with `kubectl logs -n veritag deploy/veritag-backend`.
 
 **Ingress returns 404:** Confirm the ingress controller is running and that `ingress.className` matches the controller's `--ingress-class` argument.
+
+## Incident response
+
+For counterfeit clone spikes, compromised service centers, emergency batch freezes/recalls, and indexer or relayer outages, follow the [Incident Response & Emergency Product Recall Runbook](runbooks/incident-and-recall.md).

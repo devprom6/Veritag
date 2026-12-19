@@ -31,6 +31,28 @@ export type DecodedRegistryEvent =
       brand: string;
     }
   | {
+      type: "brand_action_proposed";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      proposalId: number;
+      caller: string;
+      action: unknown;
+    }
+  | {
+      type: "brand_action_executed";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      proposalId: number;
+      action: unknown;
+      approvals: string[];
+    }
+  | {
       type: "service_center_registered";
       id: string;
       ledger: number;
@@ -39,6 +61,25 @@ export type DecodedRegistryEvent =
       brand: string;
       serviceCenter: string;
       authorized: boolean;
+    }
+  | {
+      type: "service_center_revoked";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      serviceCenter: string;
+    }
+  | {
+      type: "service_center_tier_updated";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      serviceCenter: string;
+      newTier: number;
     }
   | {
       type: "batch_committed";
@@ -51,6 +92,35 @@ export type DecodedRegistryEvent =
       root: string;
       warrantyMonths: number;
       unitCount: number;
+      metadataCid?: string;
+    }
+  | {
+      type: "batch_transfer_limit_updated";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      batchId: string;
+      maxTransfers: number | null;
+    }
+  | {
+      type: "batch_frozen";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      batchId: string;
+    }
+  | {
+      type: "batch_unfrozen";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      batchId: string;
     }
   | {
       type: "unit_activated";
@@ -63,6 +133,16 @@ export type DecodedRegistryEvent =
       batchId: string;
       owner: string;
       warrantyExpiry: number;
+    }
+  | {
+      type: "warranty_extended";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      unitId: string;
+      addedMonths: number;
+      newWarrantyEnd: number;
     }
   | {
       type: "duplicate_attempt";
@@ -100,6 +180,7 @@ export type DecodedRegistryEvent =
       unitId: string;
       from: string;
       to: string;
+      transferCount?: number;
     }
   | {
       type: "claim_filed";
@@ -132,6 +213,17 @@ export type DecodedRegistryEvent =
       reasonHash: string;
     }
   | {
+      type: "unit_retired";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      unitId: string;
+      caller: string;
+      reasonCode: number;
+      certHash: string;
+    }
+  | {
       type: "batch_recalled";
       id: string;
       ledger: number;
@@ -140,6 +232,15 @@ export type DecodedRegistryEvent =
       brand: string;
       batchId: string;
       reasonHash: string;
+    }
+  | {
+      type: "batch_frozen";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      batchId: string;
     };
 
 function toScVal(item: xdr.ScVal | string): xdr.ScVal {
@@ -158,9 +259,41 @@ function asHex(val: unknown): string {
 
 function asNumber(val: unknown): number {
   if (typeof val === "bigint") return Number(val);
-  if (typeof val === "number") return val;
-  if (typeof val === "string") return Number(val);
+  if (typeof val === "number") {
+    if (Number.isNaN(val)) {
+      throw new Error("Expected finite numeric value, got NaN");
+    }
+    return val;
+  }
+  if (typeof val === "string") {
+    const parsed = Number(val);
+    if (Number.isNaN(parsed)) {
+      throw new Error(`Expected numeric string, got ${val}`);
+    }
+    return parsed;
+  }
   throw new Error(`Expected numeric value, got ${typeof val}`);
+}
+
+/** Recursively converts Soroban native values (Buffers, bigints) into JSON-safe values. */
+function toJsonSafe(val: unknown): unknown {
+  if (val instanceof Uint8Array || Buffer.isBuffer(val)) {
+    return Buffer.from(val).toString("hex");
+  }
+  if (typeof val === "bigint") {
+    return Number.isSafeInteger(Number(val)) ? Number(val) : val.toString();
+  }
+  if (Array.isArray(val)) {
+    return val.map(toJsonSafe);
+  }
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = toJsonSafe(v);
+    }
+    return out;
+  }
+  return val;
 }
 
 const CLAIM_OUTCOMES: ReadonlyArray<"Pending" | "Approved" | "Rejected" | "Repaired" | "Replaced"> = [
@@ -213,6 +346,28 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         brand: String(topicsNative[1]),
       };
 
+    case "brand_action_proposed":
+      return {
+        ...base,
+        type: "brand_action_proposed",
+        brand: String(topicsNative[1]),
+        proposalId: asNumber(topicsNative[2]),
+        caller: String(data.caller),
+        action: toJsonSafe(data.action),
+      };
+
+    case "brand_action_executed":
+      return {
+        ...base,
+        type: "brand_action_executed",
+        brand: String(topicsNative[1]),
+        proposalId: asNumber(topicsNative[2]),
+        action: toJsonSafe(data.action),
+        approvals: Array.isArray(data.approvals)
+          ? data.approvals.map((a) => String(a))
+          : [],
+      };
+
     case "service_center_registered":
       return {
         ...base,
@@ -220,6 +375,23 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         brand: String(topicsNative[1]),
         serviceCenter: String(topicsNative[2]),
         authorized: Boolean(data.authorized),
+      };
+
+    case "service_center_revoked":
+      return {
+        ...base,
+        type: "service_center_revoked",
+        brand: String(topicsNative[1]),
+        serviceCenter: String(topicsNative[2]),
+      };
+
+    case "service_center_tier_updated":
+      return {
+        ...base,
+        type: "service_center_tier_updated",
+        brand: String(topicsNative[1]),
+        serviceCenter: String(topicsNative[2]),
+        newTier: asNumber(data.new_tier),
       };
 
     case "batch_committed":
@@ -231,6 +403,37 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         root: asHex(data.root),
         warrantyMonths: asNumber(data.warranty_months),
         unitCount: asNumber(data.unit_count),
+        ...(data.metadata_cid !== undefined && data.metadata_cid !== null
+          ? { metadataCid: asHex(data.metadata_cid) }
+          : {}),
+      };
+
+    case "batch_transfer_limit_updated":
+      return {
+        ...base,
+        type: "batch_transfer_limit_updated",
+        brand: String(topicsNative[1]),
+        batchId: asHex(topicsNative[2]),
+        maxTransfers:
+          data.max_transfers !== undefined && data.max_transfers !== null
+            ? asNumber(data.max_transfers)
+            : null,
+      };
+
+    case "batch_frozen":
+      return {
+        ...base,
+        type: "batch_frozen",
+        brand: String(topicsNative[1]),
+        batchId: asHex(topicsNative[2]),
+      };
+
+    case "batch_unfrozen":
+      return {
+        ...base,
+        type: "batch_unfrozen",
+        brand: String(topicsNative[1]),
+        batchId: asHex(topicsNative[2]),
       };
 
     case "unit_activated":
@@ -242,6 +445,15 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         batchId: asHex(data.batch_id),
         owner: String(data.owner),
         warrantyExpiry: asNumber(data.warranty_expiry),
+      };
+
+    case "warranty_extended":
+      return {
+        ...base,
+        type: "warranty_extended",
+        unitId: asHex(topicsNative[1]),
+        addedMonths: asNumber(data.added_months),
+        newWarrantyEnd: asNumber(data.new_warranty_end),
       };
 
     case "duplicate_attempt":
@@ -275,6 +487,9 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         unitId: asHex(topicsNative[1]),
         from: String(data.from),
         to: String(data.to),
+        ...(data.transfer_count !== undefined && data.transfer_count !== null
+          ? { transferCount: asNumber(data.transfer_count) }
+          : {}),
       };
 
     case "claim_filed":
@@ -304,6 +519,16 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         reasonHash: asHex(data.reason_hash),
       };
 
+    case "unit_retired":
+      return {
+        ...base,
+        type: "unit_retired",
+        unitId: asHex(topicsNative[1]),
+        caller: String(data.caller),
+        reasonCode: asNumber(data.reason_code),
+        certHash: asHex(data.cert_hash),
+      };
+
     case "batch_recalled":
       return {
         ...base,
@@ -311,6 +536,20 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         brand: String(topicsNative[1]),
         batchId: asHex(topicsNative[2]),
         reasonHash: asHex(data.reason_hash),
+        ...(data.severity !== undefined && data.severity !== null
+          ? { severity: asNumber(data.severity) }
+          : {}),
+        ...(data.notice_hash !== undefined && data.notice_hash !== null
+          ? { noticeHash: asHex(data.notice_hash) }
+          : {}),
+      };
+
+    case "batch_frozen":
+      return {
+        ...base,
+        type: "batch_frozen",
+        brand: String(topicsNative[1]),
+        batchId: asHex(topicsNative[2]),
       };
 
     default:

@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS service_centers (
 );
 
 CREATE TABLE IF NOT EXISTS batches (
-  brand TEXT NOT NULL,
+  brand TEXT NOT NULL REFERENCES brands(address) ON DELETE CASCADE,
   batch_id TEXT NOT NULL,
   merkle_root TEXT NOT NULL,
   warranty_months INTEGER NOT NULL,
@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS batches (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (brand, batch_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_batches_brand_created_at ON batches(brand, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS batch_units (
   unit_id TEXT PRIMARY KEY,
@@ -41,8 +43,11 @@ CREATE TABLE IF NOT EXISTS batch_units (
   proof JSONB NOT NULL,
   exported_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (brand, batch_id, serial_hash)
+  UNIQUE (brand, batch_id, serial_hash),
+  FOREIGN KEY (brand, batch_id) REFERENCES batches(brand, batch_id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_batch_units_brand_batch_created_at ON batch_units(brand, batch_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS units (
   unit_id TEXT PRIMARY KEY,
@@ -55,11 +60,13 @@ CREATE TABLE IF NOT EXISTS units (
   claims_used INTEGER NOT NULL DEFAULT 0,
   duplicate_attempts INTEGER NOT NULL DEFAULT 0,
   scan_count BIGINT NOT NULL DEFAULT 0,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (brand, batch_id) REFERENCES batches(brand, batch_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_units_owner ON units(owner);
 CREATE INDEX IF NOT EXISTS idx_units_brand_batch ON units(brand, batch_id);
+CREATE INDEX IF NOT EXISTS idx_units_status_warranty_expiry ON units(status, warranty_expiry);
 
 CREATE TABLE IF NOT EXISTS unit_events (
   id TEXT PRIMARY KEY,
@@ -121,7 +128,7 @@ CREATE TABLE IF NOT EXISTS unit_transfers_default
   PARTITION OF unit_transfers DEFAULT;
 
 CREATE TABLE IF NOT EXISTS claims (
-  unit_id TEXT NOT NULL,
+  unit_id TEXT NOT NULL REFERENCES units(unit_id) ON DELETE CASCADE,
   claim_id INTEGER NOT NULL,
   service_center TEXT NOT NULL,
   outcome TEXT NOT NULL DEFAULT 'Pending',
@@ -132,6 +139,7 @@ CREATE TABLE IF NOT EXISTS claims (
 );
 
 CREATE INDEX IF NOT EXISTS idx_claims_service_center ON claims(service_center, outcome);
+CREATE INDEX IF NOT EXISTS idx_claims_service_center_filed_at ON claims(service_center, filed_at DESC);
 
 CREATE TABLE IF NOT EXISTS files (
   hash TEXT PRIMARY KEY,
@@ -166,6 +174,8 @@ CREATE TABLE IF NOT EXISTS auth_challenges (
   expires_at BIGINT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires_at ON auth_challenges(expires_at);
 
 CREATE TABLE IF NOT EXISTS transfer_offers (
   unit_id TEXT PRIMARY KEY,

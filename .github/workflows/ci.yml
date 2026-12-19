@@ -27,6 +27,9 @@ jobs:
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
       - name: Build WASM release artifacts
         run: cargo build --workspace --target wasm32v1-none --release
 
@@ -84,8 +87,20 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+
       - name: Install Playwright Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm --filter @veritag/web exec playwright install --with-deps chromium
+
+      - name: Install Playwright system dependencies (cached browser)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm --filter @veritag/web exec playwright install-deps chromium
 
       - name: Build @veritag/sdk
         run: pnpm --filter @veritag/sdk build
@@ -100,3 +115,25 @@ jobs:
           name: playwright-report
           path: web/playwright-report/
           retention-days: 7
+
+  devops-lint:
+    name: Helm & Shell Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm chart
+        run: helm lint deploy/helm/veritag
+
+      - name: Render Helm chart templates
+        run: helm template veritag deploy/helm/veritag > /dev/null
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Lint shell scripts
+        run: shellcheck scripts/*.sh

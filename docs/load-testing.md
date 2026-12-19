@@ -72,9 +72,9 @@ docker pull grafana/k6
 Start the backend first:
 
 ```bash
-docker compose up -d postgres minio
-pnpm --filter backend db:migrate
-pnpm --filter backend dev
+docker compose up -d postgres minio minio-init
+pnpm --filter @veritag/backend db:migrate
+pnpm --filter @veritag/backend dev
 ```
 
 Then in a second terminal:

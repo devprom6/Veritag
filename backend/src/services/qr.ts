@@ -42,13 +42,24 @@ export function formatPrintableExport(
   });
 }
 
-export function toCsvExport(rows: readonly PrintableUnitRow[]): string {
-  const header = "unit_id,serial,scratch_secret,qr_url,serial_hash";
-  const escapeCsv = (val: string): string =>
-    /[",\n]/.test(val) ? `"${val.replace(/"/g, '""')}"` : val;
+export const CSV_HEADER = "unit_id,serial,scratch_secret,qr_url,serial_hash";
 
-  const lines = rows.map((r) =>
-    [r.unitId, r.serial, r.scratchSecret, r.qrUrl, r.serialHash].map(escapeCsv).join(","),
-  );
-  return [header, ...lines].join("\n");
+export function escapeCsv(val: string): string {
+  const neutralized = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+  return /[",\n\r]/.test(neutralized)
+    ? `"${neutralized.replace(/"/g, '""')}"`
+    : neutralized;
+}
+
+export function toCsvRows(rows: readonly PrintableUnitRow[]): string {
+  return rows
+    .map((r) =>
+      [r.unitId, r.serial, r.scratchSecret, r.qrUrl, r.serialHash].map(escapeCsv).join(","),
+    )
+    .join("\n");
+}
+
+export function toCsvExport(rows: readonly PrintableUnitRow[]): string {
+  const body = toCsvRows(rows);
+  return body ? `${CSV_HEADER}\n${body}` : CSV_HEADER;
 }

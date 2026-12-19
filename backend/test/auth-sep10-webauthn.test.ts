@@ -218,10 +218,10 @@ describe("WebAuthn assertion hardening", () => {
     return { auth, privateKey, publicKeyHex, account };
   }
 
-  it("accepts valid assertions and rejects mismatched WebAuthn fields", () => {
+  it("accepts valid assertions and rejects mismatched WebAuthn fields", async () => {
     const { auth, privateKey, publicKeyHex, account } = setup();
 
-    const verify = (
+    const verify = async (
       overrides: {
         rpId?: string;
         origin?: string;
@@ -230,8 +230,8 @@ describe("WebAuthn assertion hardening", () => {
         challengeValue?: string;
         rawClientDataJson?: string;
       } = {},
-    ): string => {
-      const challenge = auth.createChallenge(account);
+    ): Promise<string> => {
+      const challenge = await auth.createChallenge(account);
       const assertion = buildWebAuthnAssertion({
         privateKey,
         challengeHashHex: challenge.challengeHashHex,
@@ -249,18 +249,18 @@ describe("WebAuthn assertion hardening", () => {
       });
     };
 
-    const token = verify();
+    const token = await verify();
     expect(auth.verifyToken(token).sub).toBe(account);
 
-    expect(() => verify({ origin: "https://evil.example" })).toThrow("InvalidOrigin");
-    expect(() => verify({ clientDataType: "webauthn.create" })).toThrow("InvalidWebAuthnType");
-    expect(() => verify({ rpId: "evil.example" })).toThrow("InvalidRpIdHash");
-    expect(() => verify({ flags: 0x04 })).toThrow("UserNotPresent");
-    expect(() => verify({ rawClientDataJson: "{not-json" })).toThrow("InvalidClientDataJson");
-    expect(() => verify({ challengeValue: "wrong-challenge" })).toThrow("ChallengeMismatch");
+    await expect(verify({ origin: "https://evil.example" })).rejects.toThrow("InvalidOrigin");
+    await expect(verify({ clientDataType: "webauthn.create" })).rejects.toThrow("InvalidWebAuthnType");
+    await expect(verify({ rpId: "evil.example" })).rejects.toThrow("InvalidRpIdHash");
+    await expect(verify({ flags: 0x04 })).rejects.toThrow("UserNotPresent");
+    await expect(verify({ rawClientDataJson: "{not-json" })).rejects.toThrow("InvalidClientDataJson");
+    await expect(verify({ challengeValue: "wrong-challenge" })).rejects.toThrow("ChallengeMismatch");
   });
 
-  it("requires WebAuthn assertions unless the raw P-256 fallback is explicitly enabled", () => {
+  it("requires WebAuthn assertions unless the raw P-256 fallback is explicitly enabled", async () => {
     const { auth, privateKey, publicKeyHex, account } = setup();
     const rawSignature = (message: string): string =>
       sign("sha256", Buffer.from(message, "utf8"), {
@@ -268,16 +268,16 @@ describe("WebAuthn assertion hardening", () => {
         dsaEncoding: "ieee-p1363",
       }).toString("hex");
 
-    const strictChallenge = auth.createChallenge(account);
-    expect(() =>
+    const strictChallenge = await auth.createChallenge(account);
+    await expect(
       auth.verifyChallenge(strictChallenge.nonce, rawSignature(strictChallenge.message), 3600, {
         publicKeyHex,
       }),
-    ).toThrow("MissingWebAuthnAssertion");
+    ).rejects.toThrow("MissingWebAuthnAssertion");
 
     const legacyAuth = new AuthService("test-jwt-secret", { allowRawP256Fallback: true });
-    const legacyChallenge = legacyAuth.createChallenge(account);
-    const token = legacyAuth.verifyChallenge(
+    const legacyChallenge = await legacyAuth.createChallenge(account);
+    const token = await legacyAuth.verifyChallenge(
       legacyChallenge.nonce,
       rawSignature(legacyChallenge.message),
       3600,

@@ -1,12 +1,24 @@
+import { createHmac } from "node:crypto";
 import { Address, Keypair, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { sha256 } from "@veritag/sdk";
 import type pg from "pg";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { AlertService } from "../src/alerts.js";
 import { decodeRegistryEvent, type RawSorobanEvent } from "../src/decoder.js";
-import { createHealthServer, parseCliArgs } from "../src/index.js";
+import {
+  abortableSleep,
+  createHealthServer,
+  parseCliArgs,
+  runIndexerLoop,
+  shutdown,
+} from "../src/index.js";
 import { IndexerPoller, type SorobanEventsProvider } from "../src/poller.js";
-import { InMemoryIndexerWriter, PostgresIndexerWriter } from "../src/writer.js";
+import {
+  InMemoryDeadLetterSink,
+  InMemoryIndexerWriter,
+  PostgresDeadLetterSink,
+  PostgresIndexerWriter,
+} from "../src/writer.js";
 
 function scSym(s: string): xdr.ScVal {
   return xdr.ScVal.scvSymbol(s);
@@ -396,24 +408,279 @@ describe("@veritag/indexer XDR decoder, poller, and idempotent writer", () => {
       lag: 0,
       latestLedger: 500,
       currentLedger: 500,
+      lastPollError: null,
+      watchedContracts: 1,
     });
-
-    shouldFail = true;
-    await expect(poller.pollOnce()).rejects.toThrow("RPC connection stalled");
-    expect(poller.getHealthStatus(50).status).toBe("lagging");
 
     const server = createHealthServer(poller, 50);
     await new Promise<void>((resolve) => server.listen(0, resolve));
     try {
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
-      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
-      expect(res.status).toBe(503);
-      const body = (await res.json()) as { status: string; lag: number };
-      expect(body.status).toBe("lagging");
+
+      const healthyRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+      expect(healthyRes.status).toBe(200);
+      const healthyBody = (await healthyRes.json()) as {
+        status: string;
+        lag: number;
+        latestLedger: number | null;
+        currentLedger: number;
+        lastPollError: string | null;
+        watchedContracts: number;
+      };
+      expect(healthyBody).toEqual({
+        status: "healthy",
+        lag: 0,
+        latestLedger: 500,
+        currentLedger: 500,
+        lastPollError: null,
+        watchedContracts: 1,
+      });
+
+      const metricsRes = await fetch(`http://127.0.0.1:${port}/metrics`);
+      expect(metricsRes.status).toBe(200);
+      expect(metricsRes.headers.get("content-type")).toContain("text/plain; version=0.0.4");
+      const metricsText = await metricsRes.text();
+      expect(metricsText).toContain("# TYPE veritag_indexer_events_fetched_total counter");
+      expect(metricsText).toContain("veritag_indexer_current_ledger 500");
+      expect(metricsText).toContain("veritag_indexer_latest_network_ledger 500");
+      expect(metricsText).toContain("veritag_indexer_watched_contracts 1");
+      expect(metricsText).toContain("veritag_indexer_up 1");
+
+      shouldFail = true;
+      await expect(poller.pollOnce()).rejects.toThrow("RPC connection stalled");
+      expect(poller.getHealthStatus(50).status).toBe("lagging");
+
+      const laggingRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+      expect(laggingRes.status).toBe(503);
+      const laggingBody = (await laggingRes.json()) as {
+        status: string;
+        lag: number;
+        lastPollError: string | null;
+      };
+      expect(laggingBody.status).toBe("lagging");
+      expect(laggingBody.lastPollError).toBe("RPC connection stalled");
+
+      const errMetricsRes = await fetch(`http://127.0.0.1:${port}/metrics`);
+      const errMetricsText = await errMetricsRes.text();
+      expect(errMetricsText).toContain("veritag_indexer_poll_errors_total 1");
+      expect(errMetricsText).toContain("veritag_indexer_up 0");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("isolates malformed XDR poison-pill events into DLQ while applying valid events and advancing cursor", async () => {
+    const brand1 = Keypair.random().publicKey();
+    const brand2 = Keypair.random().publicKey();
+
+    const validBefore: RawSorobanEvent = {
+      id: "000300-1",
+      ledger: 300,
+      txHash: "tx-300",
+      topic: [scSym("brand_registered").toXDR("base64"), scAddr(brand1).toXDR("base64")],
+      value: scMap([["domain", xdr.ScVal.scvString("valid-before.ch")]]).toXDR("base64"),
+    };
+    const malformedMiddle: RawSorobanEvent = {
+      id: "000301-1",
+      ledger: 301,
+      txHash: "tx-301",
+      topic: ["!!!not-valid-base64-xdr!!!"],
+      value: "!!!corrupt!!!",
+    };
+    const validAfter: RawSorobanEvent = {
+      id: "000302-1",
+      ledger: 302,
+      txHash: "tx-302",
+      topic: [scSym("brand_registered").toXDR("base64"), scAddr(brand2).toXDR("base64")],
+      value: scMap([["domain", xdr.ScVal.scvString("valid-after.ch")]]).toXDR("base64"),
+    };
+
+    const writer = new InMemoryIndexerWriter();
+    const dlq = new InMemoryDeadLetterSink();
+    const provider: SorobanEventsProvider = {
+      async fetchEvents() {
+        return {
+          latestLedger: 305,
+          cursor: "cursor-302",
+          events: [validBefore, malformedMiddle, validAfter],
+        };
+      },
+    };
+
+    const poller = new IndexerPoller({
+      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+      provider,
+      writer,
+      deadLetterSink: dlq,
+      poisonPillPolicy: "dead-letter",
+    });
+
+    const stats = await poller.pollOnce();
+    expect(stats.fetched).toBe(3);
+    expect(stats.applied).toBe(2);
+    expect(writer.brands.get(brand1)?.domain).toBe("valid-before.ch");
+    expect(writer.brands.get(brand2)?.domain).toBe("valid-after.ch");
+    expect(await writer.getCursor()).toEqual({ lastLedger: 305, lastCursor: "cursor-302" });
+
+    expect(dlq.entries).toHaveLength(1);
+    expect(dlq.entries[0]?.raw.id).toBe("000301-1");
+    expect(dlq.entries[0]?.stage).toBe("decode");
+    expect(poller.getMetrics().eventsFailedTotal).toBe(1);
+
+    // PostgresDeadLetterSink records into dead_letter_events
+    const dlqQueries: string[] = [];
+    const mockDlqPool = {
+      query: async (sql: string) => {
+        dlqQueries.push(sql);
+        return { rowCount: 1, rows: [] };
+      },
+      end: async () => {},
+    } as unknown as pg.Pool;
+    const pgDlq = new PostgresDeadLetterSink(mockDlqPool);
+    await pgDlq.recordDeadLetter(malformedMiddle, new Error("bad XDR"), "decode");
+    expect(dlqQueries.some((q) => q.includes("INSERT INTO dead_letter_events"))).toBe(true);
+
+    // fail-fast policy aborts without advancing cursor
+    const failFastWriter = new InMemoryIndexerWriter();
+    const failFastPoller = new IndexerPoller({
+      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+      provider,
+      writer: failFastWriter,
+      poisonPillPolicy: "fail-fast",
+    });
+    await expect(failFastPoller.pollOnce()).rejects.toThrow();
+    expect(await failFastWriter.getCursor()).toEqual({ lastLedger: 0, lastCursor: "" });
+  });
+
+  it("batches PostgreSQL event writes and cursor updates in a single transaction with atomic rollback", async () => {
+    const brand1 = Keypair.random().publicKey();
+    const brand2 = Keypair.random().publicKey();
+    const event1 = decodeRegistryEvent({
+      id: "000400-1",
+      ledger: 400,
+      txHash: "tx-400",
+      topic: [scSym("brand_registered"), scAddr(brand1)],
+      value: scMap([["domain", xdr.ScVal.scvString("batch-one.ch")]]),
+    })!;
+    const event2 = decodeRegistryEvent({
+      id: "000401-1",
+      ledger: 401,
+      txHash: "tx-401",
+      topic: [scSym("brand_registered"), scAddr(brand2)],
+      value: scMap([["domain", xdr.ScVal.scvString("batch-two.ch")]]),
+    })!;
+
+    let connectCount = 0;
+    const executedSql: string[] = [];
+    const mockClient = {
+      query: async (sql: string) => {
+        executedSql.push(sql.trim());
+        return { rowCount: 1, rows: [{ id: "ok" }] };
+      },
+      release: () => {},
+    };
+    const mockPool = {
+      connect: async () => {
+        connectCount++;
+        return mockClient;
+      },
+      query: async () => ({ rowCount: 0, rows: [] }),
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const pgWriter = new PostgresIndexerWriter(mockPool);
+    const batchRes = await pgWriter.applyEventBatch(
+      [
+        { event: event1, finalized: true },
+        { event: event2, finalized: false },
+      ],
+      { lastLedger: 401, lastCursor: "cursor-401" },
+    );
+
+    expect(batchRes.applied).toBe(2);
+    expect(connectCount).toBe(1);
+    expect(executedSql.filter((s) => s === "BEGIN")).toHaveLength(1);
+    expect(executedSql.filter((s) => s === "COMMIT")).toHaveLength(1);
+    expect(executedSql.some((s) => s.includes("INSERT INTO indexer_state"))).toBe(true);
+
+    // Mid-batch failure triggers ROLLBACK and does not commit cursor
+    const rollbackSql: string[] = [];
+    const failingClient = {
+      query: async (sql: string, params?: unknown[]) => {
+        rollbackSql.push(sql.trim());
+        if (sql.includes("INSERT INTO brands") && params?.[0] === brand2) {
+          throw new Error("Simulated mid-batch DB failure");
+        }
+        return { rowCount: 1, rows: [{ id: "ok" }] };
+      },
+      release: () => {},
+    };
+    const failingPool = {
+      connect: async () => failingClient,
+      query: async () => ({ rowCount: 0, rows: [] }),
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const failingWriter = new PostgresIndexerWriter(failingPool);
+    await expect(
+      failingWriter.applyEventBatch(
+        [
+          { event: event1, finalized: true },
+          { event: event2, finalized: true },
+        ],
+        { lastLedger: 401, lastCursor: "cursor-401" },
+      ),
+    ).rejects.toThrow("Simulated mid-batch DB failure");
+
+    expect(rollbackSql.filter((s) => s === "BEGIN")).toHaveLength(1);
+    expect(rollbackSql.filter((s) => s === "ROLLBACK")).toHaveLength(1);
+    expect(rollbackSql.some((s) => s === "COMMIT")).toBe(false);
+    expect(rollbackSql.some((s) => s.includes("INSERT INTO indexer_state"))).toBe(false);
+  });
+
+  it("shuts down polling loop, abortable sleep, health server, and writer cleanly on abort", async () => {
+    const writer = new InMemoryIndexerWriter();
+    const closeSpy = vi.spyOn(writer, "close");
+
+    let pollCount = 0;
+    const controller = new AbortController();
+    const provider: SorobanEventsProvider = {
+      async fetchEvents() {
+        pollCount++;
+        // Abort during first poll; loop should finish in-flight pollOnce and exit cleanly
+        controller.abort();
+        return { latestLedger: 700, cursor: "c-700", events: [] };
+      },
+    };
+
+    const poller = new IndexerPoller({
+      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+      provider,
+      writer,
+    });
+
+    const healthServer = createHealthServer(poller, 50);
+    await new Promise<void>((resolve) => healthServer.listen(0, resolve));
+    const closeServerSpy = vi.spyOn(healthServer, "close");
+
+    await runIndexerLoop({
+      poller,
+      pollIntervalMs: 60_000,
+      signal: controller.signal,
+    });
+
+    expect(pollCount).toBe(1);
+
+    // Verify abortableSleep resolves immediately on abort without waiting 60s
+    const sleepController = new AbortController();
+    const sleepPromise = abortableSleep(60_000, sleepController.signal);
+    sleepController.abort();
+    await sleepPromise;
+
+    await shutdown({ healthServer, writer });
+    expect(closeServerSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -647,5 +914,423 @@ describe("@veritag/indexer AlertService webhook dispatcher", () => {
       true,
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("retries HTTP 429 with Retry-After, exhausts HTTP 500 retries, and handles timeouts without throwing", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // 1. HTTP 429 followed by 200 OK
+    const headers429 = new Headers({ "Retry-After": "0" });
+    fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: headers429,
+        text: async () => "rate limited",
+      })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const alerts429 = new AlertService({
+      discordUrl: "https://discord.example/webhook",
+      maxRetries: 2,
+      retryBaseDelayMs: 1,
+      timeoutMs: 2500,
+    });
+
+    const recallEvent = {
+      type: "batch_recalled" as const,
+      id: "alert-429-001",
+      ledger: 700,
+      txHash: "tx-429-001",
+      createdAt: "2026-01-15T13:00:00Z",
+      brand: "GBRAND429",
+      batchId: "batch-429",
+      reasonHash: "reason-429",
+    };
+
+    await expect(alerts429.dispatchAlert(recallEvent)).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]![1].signal).toBeInstanceOf(AbortSignal);
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    // 2. HTTP 500 retry exhaustion (1 initial + 2 retries = 3 calls), never throws
+    fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 500,
+      statusText: "Internal Server Error",
+      text: async () => "upstream error",
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const alerts500 = new AlertService({
+      slackUrl: "https://slack.example/webhook",
+      maxRetries: 2,
+      retryBaseDelayMs: 1,
+    });
+
+    await expect(alerts500.dispatchAlert(recallEvent)).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(errorSpy).toHaveBeenCalled();
+
+    // 3. Request timeout (AbortError / TimeoutError), never throws
+    errorSpy.mockClear();
+    const timeoutErr = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    fetchMock = vi.fn().mockRejectedValue(timeoutErr);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const alertsTimeout = new AlertService({
+      telegramUrl: "https://telegram.example/webhook",
+      maxRetries: 1,
+      retryBaseDelayMs: 1,
+      timeoutMs: 50,
+    });
+
+    await expect(alertsTimeout.dispatchAlert(recallEvent)).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(errorSpy).toHaveBeenCalled();
+
+    errorSpy.mockRestore();
+  });
+
+  it("sends HMAC-SHA256 signed generic webhooks and supports duplicate_attempt and batch_frozen subscriptions", async () => {
+    const secret = "whsec_veritag_test_secret";
+    const webhookUrl = "https://monitor.example.com/webhooks/veritag";
+
+    // Default subscriptions should skip duplicate_attempt and batch_frozen
+    const defaultAlerts = new AlertService({
+      webhookUrl,
+      webhookSecret: secret,
+      contractId: "CCONTRACT_HMAC",
+      network: "mainnet",
+    });
+
+    const dupEvent = {
+      type: "duplicate_attempt" as const,
+      id: "alert-dup-001",
+      ledger: 800,
+      txHash: "tx-dup-001",
+      createdAt: "2026-01-15T14:00:00Z",
+      unitId: "unit-dup-001",
+      caller: "GCALLER001",
+    };
+
+    const frozenEvent = {
+      type: "batch_frozen" as const,
+      id: "alert-frozen-001",
+      ledger: 801,
+      txHash: "tx-frozen-001",
+      createdAt: "2026-01-15T14:05:00Z",
+      brand: "GBRAND_FROZEN",
+      batchId: "batch-frozen-001",
+    };
+
+    await defaultAlerts.dispatchAlert(dupEvent);
+    await defaultAlerts.dispatchAlert(frozenEvent);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Opt-in subscriptions should dispatch both with valid HMAC-SHA256 headers
+    const subscribedAlerts = new AlertService({
+      webhookUrl,
+      webhookSecret: secret,
+      contractId: "CCONTRACT_HMAC",
+      network: "mainnet",
+      subscribedEvents: ["batch_recalled", "unit_flagged", "duplicate_attempt", "batch_frozen"],
+    });
+
+    await subscribedAlerts.dispatchAlert(dupEvent, { brandDomain: "luxury.example" });
+    await subscribedAlerts.dispatchAlert(frozenEvent, { brandDomain: "luxury.example" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const [dupUrl, dupInit] = fetchMock.mock.calls[0]!;
+    expect(dupUrl).toBe(webhookUrl);
+    const dupHeaders = dupInit.headers as Record<string, string>;
+    const dupTs = dupHeaders["X-Veritag-Timestamp"]!;
+    const dupSig = dupHeaders["X-Veritag-Signature"]!;
+    const dupBody = dupInit.body as string;
+    const expectedDupSig = `sha256=${createHmac("sha256", secret).update(`${dupTs}.${dupBody}`).digest("hex")}`;
+    expect(dupSig).toBe(expectedDupSig);
+
+    const parsedDup = JSON.parse(dupBody);
+    expect(parsedDup).toMatchObject({
+      event: "duplicate_attempt",
+      severity: "high",
+      contractId: "CCONTRACT_HMAC",
+      brandDomain: "luxury.example",
+      ledger: 800,
+      txHash: "tx-dup-001",
+      timestamp: "2026-01-15T14:00:00Z",
+      data: {
+        unitId: "unit-dup-001",
+        caller: "GCALLER001",
+      },
+      links: {
+        tx: "https://stellar.expert/explorer/public/tx/tx-dup-001",
+        contract: "https://stellar.expert/explorer/public/contract/CCONTRACT_HMAC",
+      },
+    });
+
+    const [, frozenInit] = fetchMock.mock.calls[1]!;
+    const parsedFrozen = JSON.parse(frozenInit.body as string);
+    expect(parsedFrozen).toMatchObject({
+      event: "batch_frozen",
+      severity: "high",
+      brandDomain: "luxury.example",
+      data: {
+        brand: "GBRAND_FROZEN",
+        batchId: "batch-frozen-001",
+      },
+    });
+  });
+});
+
+describe("@veritag/indexer passkey persistence and ledger partitioning", () => {
+  it("hydrates dynamically discovered passkey accounts on restarted pollers and projects lifecycle events", async () => {
+    const factoryId = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+    const accountId = "CDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+    const recoveryAddr = Keypair.random().publicKey();
+    const cred1 = sha256("CRED-1");
+    const cred2 = sha256("CRED-2");
+    const cred3 = sha256("CRED-3");
+
+    const writer = new InMemoryIndexerWriter();
+
+    // First poller discovers account_deployed from account_factory
+    const deployEvent: RawSorobanEvent = {
+      id: "000900-1",
+      ledger: 900,
+      txHash: "tx-deploy",
+      contractId: factoryId,
+      topic: [scSym("account_deployed"), scAddr(accountId)],
+      value: scMap([
+        ["account", scAddr(accountId)],
+        ["credential_id", scBytes32(cred1)],
+      ]),
+    };
+
+    const poller1 = new IndexerPoller({
+      contractIds: [factoryId],
+      contractKinds: { [factoryId]: "account_factory" },
+      provider: {
+        async fetchEvents() {
+          return { latestLedger: 900, cursor: "c-900", events: [deployEvent] };
+        },
+      },
+      writer,
+    });
+
+    await poller1.pollOnce();
+    expect(poller1.getWatchedContractIds()).toContain(accountId);
+    expect(await writer.listWatchedPasskeyAccounts()).toEqual([accountId]);
+
+    // Restarted poller (fresh instance) hydrates accountId from writer and receives passkey events
+    const observedContractIds: string[][] = [];
+    const lifecycleEvents: RawSorobanEvent[] = [
+      {
+        id: "000901-1",
+        ledger: 901,
+        txHash: "tx-add",
+        contractId: accountId,
+        topic: [scSym("passkey_added"), scBytes32(cred2)],
+        value: scMap([["credential_id", scBytes32(cred2)]]),
+      },
+      {
+        id: "000902-1",
+        ledger: 902,
+        txHash: "tx-rotate",
+        contractId: accountId,
+        topic: [scSym("passkey_rotated"), scBytes32(cred3)],
+        value: scMap([
+          ["old_credential_id", scBytes32(cred1)],
+          ["new_credential_id", scBytes32(cred3)],
+        ]),
+      },
+      {
+        id: "000903-1",
+        ledger: 903,
+        txHash: "tx-remove",
+        contractId: accountId,
+        topic: [scSym("passkey_removed"), scBytes32(cred2)],
+        value: scMap([["credential_id", scBytes32(cred2)]]),
+      },
+      {
+        id: "000904-1",
+        ledger: 904,
+        txHash: "tx-recovery",
+        contractId: accountId,
+        topic: [scSym("recovery_updated"), scAddr(recoveryAddr)],
+        value: scMap([["recovery", scAddr(recoveryAddr)]]),
+      },
+    ];
+
+    const poller2 = new IndexerPoller({
+      contractIds: [factoryId],
+      contractKinds: { [factoryId]: "account_factory" },
+      provider: {
+        async fetchEvents(params) {
+          observedContractIds.push([...(params.contractIds ?? [])]);
+          return { latestLedger: 905, cursor: "c-905", events: lifecycleEvents };
+        },
+      },
+      writer,
+    });
+
+    await poller2.pollOnce();
+    expect(observedContractIds[0]).toContain(accountId);
+
+    const walletState = writer.passkeyWallets.get(accountId)!;
+    expect(walletState.deployed).toBe(true);
+    expect(Array.from(walletState.credentialIds)).toEqual([cred3.toString("hex")]);
+    expect(walletState.recoveryAddress).toBe(recoveryAddr);
+
+    // Verify PostgresIndexerWriter SQL for passkey lifecycle and hydration
+    const pgQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const mockClient = {
+      query: async (sql: string, params: unknown[] = []) => {
+        pgQueries.push({ sql: sql.trim(), params });
+        if (sql.includes("INSERT INTO unit_events")) {
+          return { rowCount: 1, rows: [{ id: params[0] }] };
+        }
+        return { rowCount: 1, rows: [] };
+      },
+      release: () => {},
+    };
+    const mockPool = {
+      connect: async () => mockClient,
+      query: async (sql: string, params: unknown[] = []) => {
+        pgQueries.push({ sql: sql.trim(), params });
+        if (sql.includes("SELECT DISTINCT wallet_address FROM passkey_wallets")) {
+          return { rowCount: 1, rows: [{ wallet_address: accountId }] };
+        }
+        return { rowCount: 0, rows: [] };
+      },
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const pgWriter = new PostgresIndexerWriter(mockPool);
+    expect(await pgWriter.listWatchedPasskeyAccounts()).toEqual([accountId]);
+
+    await pgWriter.applyEvent(
+      {
+        type: "passkey_added",
+        id: "pg-pk-1",
+        ledger: 910,
+        txHash: "tx-pg-1",
+        createdAt: "2026-01-16T00:00:00Z",
+        account: accountId,
+        credentialId: cred2.toString("hex"),
+      },
+      true,
+    );
+    await pgWriter.applyEvent(
+      {
+        type: "passkey_rotated",
+        id: "pg-pk-2",
+        ledger: 911,
+        txHash: "tx-pg-2",
+        createdAt: "2026-01-16T00:01:00Z",
+        account: accountId,
+        oldCredentialId: cred2.toString("hex"),
+        newCredentialId: cred3.toString("hex"),
+      },
+      true,
+    );
+    await pgWriter.applyEvent(
+      {
+        type: "passkey_removed",
+        id: "pg-pk-3",
+        ledger: 912,
+        txHash: "tx-pg-3",
+        createdAt: "2026-01-16T00:02:00Z",
+        account: accountId,
+        credentialId: cred3.toString("hex"),
+      },
+      true,
+    );
+    await pgWriter.applyEvent(
+      {
+        type: "recovery_updated",
+        id: "pg-pk-4",
+        ledger: 913,
+        txHash: "tx-pg-4",
+        createdAt: "2026-01-16T00:03:00Z",
+        account: accountId,
+        recovery: recoveryAddr,
+      },
+      true,
+    );
+
+    expect(pgQueries.some((q) => q.sql.includes("INSERT INTO passkey_wallets"))).toBe(true);
+    expect(pgQueries.some((q) => q.sql.includes("DELETE FROM passkey_wallets"))).toBe(true);
+    expect(
+      pgQueries.some((q) =>
+        q.sql.includes("UPDATE passkey_wallets SET recovery_address = $2"),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates partition bounds, deduplicates bucket DDL, and ensures partitions during polling", async () => {
+    const ddlStatements: string[] = [];
+    const mockPool = {
+      connect: async () => ({
+        query: async () => ({ rowCount: 1, rows: [{ id: "ok" }] }),
+        release: () => {},
+      }),
+      query: async (sql: string) => {
+        if (sql.includes("CREATE TABLE IF NOT EXISTS")) {
+          ddlStatements.push(sql.trim());
+        }
+        return { rowCount: 0, rows: [] };
+      },
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const pgWriter = new PostgresIndexerWriter(mockPool);
+
+    // Invalid argument rejection
+    await expect(pgWriter.ensurePartitionsForLedger(-1)).rejects.toThrow("Invalid currentLedger");
+    await expect(pgWriter.ensurePartitionsForLedger(1.5)).rejects.toThrow("Invalid currentLedger");
+    await expect(pgWriter.ensurePartitionsForLedger(Number.NaN)).rejects.toThrow(
+      "Invalid currentLedger",
+    );
+    await expect(pgWriter.ensurePartitionsForLedger(100, -1)).rejects.toThrow(
+      "Invalid lookaheadPartitions",
+    );
+    await expect(pgWriter.ensurePartitionsForLedger(100, 1, 0)).rejects.toThrow(
+      "Invalid partitionSize",
+    );
+
+    // First call in bucket [0, 100000) creates p0 and p100000 for both tables (4 DDL statements)
+    await pgWriter.ensurePartitionsForLedger(50_000);
+    expect(ddlStatements).toEqual([
+      "CREATE TABLE IF NOT EXISTS raw_events_p0 PARTITION OF raw_events FOR VALUES FROM (0) TO (100000)",
+      "CREATE TABLE IF NOT EXISTS unit_transfers_p0 PARTITION OF unit_transfers FOR VALUES FROM (0) TO (100000)",
+      "CREATE TABLE IF NOT EXISTS raw_events_p100000 PARTITION OF raw_events FOR VALUES FROM (100000) TO (200000)",
+      "CREATE TABLE IF NOT EXISTS unit_transfers_p100000 PARTITION OF unit_transfers FOR VALUES FROM (100000) TO (200000)",
+    ]);
+
+    // Same bucket call is memoized -> no additional DDL
+    await pgWriter.ensurePartitionsForLedger(99_999);
+    expect(ddlStatements).toHaveLength(4);
+
+    // Crossing 100,000 boundary -> runs DDL for bucket 100,000
+    const poller = new IndexerPoller({
+      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+      provider: {
+        async fetchEvents() {
+          return { latestLedger: 100_050, cursor: "c-100050", events: [] };
+        },
+      },
+      writer: pgWriter,
+    });
+
+    await poller.pollOnce();
+    expect(ddlStatements).toHaveLength(8);
+    expect(ddlStatements).toContain(
+      "CREATE TABLE IF NOT EXISTS raw_events_p200000 PARTITION OF raw_events FOR VALUES FROM (200000) TO (300000)",
+    );
   });
 });

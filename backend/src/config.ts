@@ -35,6 +35,9 @@ export interface BackendConfig {
   allowRawP256Fallback: boolean;
   s3Endpoint: string;
   s3Bucket: string;
+  s3AccessKeyId: string;
+  s3SecretAccessKey: string;
+  s3Region: string;
   localStorageDir: string;
 }
 
@@ -84,6 +87,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     allowRawP256Fallback: env.ALLOW_RAW_P256_FALLBACK === "true",
     s3Endpoint: env.S3_ENDPOINT ?? "http://localhost:9000",
     s3Bucket: env.S3_BUCKET ?? "veritag-files",
+    s3AccessKeyId: env.S3_ACCESS_KEY_ID ?? "",
+    s3SecretAccessKey: env.S3_SECRET_ACCESS_KEY ?? "",
+    s3Region: env.S3_REGION ?? "us-east-1",
     localStorageDir: env.LOCAL_STORAGE_DIR ?? ".data/storage",
   };
 }

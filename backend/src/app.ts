@@ -5,6 +5,8 @@ import { InMemoryRepository, type Repository } from "./db/repository.js";
 import { createV1Router } from "./routes/api.js";
 import { registerOpenApiRoutes } from "./routes/openapi.js";
 import { AuthService, SlidingWindowRateLimiter } from "./services/auth.js";
+import { createRequestLogger } from "./services/logger.js";
+import { MetricsRegistry } from "./services/metrics.js";
 import { type RelayerService, StellarFeeSponsorService } from "./services/relayer.js";
 import { SorobanTransactionService } from "./services/soroban-tx.js";
 import { ContentAddressedMemoryStorage, type ObjectStorageAdapter } from "./services/storage.js";
@@ -19,6 +21,8 @@ export interface CreateAppOptions {
   relayer?: RelayerService;
   sorobanTx?: SorobanTransactionService;
   ttlWorker?: TtlMaintenanceWorker;
+  metrics?: MetricsRegistry;
+  checkSorobanHealth?: boolean;
   tomlFetch?: typeof fetch;
 }
 
@@ -44,17 +48,21 @@ export function createApp(options: CreateAppOptions = {}): Hono {
       },
     });
   const sorobanTx = options.sorobanTx ?? new SorobanTransactionService(config);
+  const metrics = options.metrics ?? new MetricsRegistry();
   const ttlWorker =
-    options.ttlWorker ?? new TtlMaintenanceWorker({ config, repo, sorobanTx });
+    options.ttlWorker ?? new TtlMaintenanceWorker({ config, repo, sorobanTx, metrics });
 
   const app = new Hono();
+
+  app.use("*", createRequestLogger(metrics));
 
   app.use(
     "*",
     cors({
       origin: "*",
       allowMethods: ["GET", "POST", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization", "X-API-Key"],
+      allowHeaders: ["Content-Type", "Authorization", "X-Request-Id"],
+      exposeHeaders: ["X-Request-Id"],
     }),
   );
 
@@ -67,6 +75,31 @@ export function createApp(options: CreateAppOptions = {}): Hono {
       accountFactoryContractId: config.accountFactoryContractId,
     }),
   );
+
+  app.get("/health/ready", async (c) => {
+    const dbOk = repo.ping ? await repo.ping() : true;
+    const shouldCheckSoroban = options.checkSorobanHealth ?? sorobanTx.isLiveRpcEnabled();
+    const sorobanHealth = shouldCheckSoroban
+      ? await sorobanTx.checkHealth()
+      : { ok: true, status: "skipped" };
+
+    const ready = dbOk && sorobanHealth.ok;
+    return c.json(
+      {
+        status: ready ? "ready" : "not_ready",
+        checks: {
+          db: dbOk ? "ok" : "error",
+          soroban: sorobanHealth.status,
+        },
+      },
+      ready ? 200 : 503,
+    );
+  });
+
+  app.get("/metrics", (c) => {
+    c.header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    return c.body(metrics.renderPrometheus(), 200);
+  });
 
   const sep10Options = () => {
     let homeDomain = "veritag.local";
@@ -133,6 +166,7 @@ export function createApp(options: CreateAppOptions = {}): Hono {
       relayer,
       sorobanTx,
       ttlWorker,
+      metrics,
       tomlFetch: options.tomlFetch,
     }),
   );
